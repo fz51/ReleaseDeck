@@ -4,6 +4,8 @@ ReleaseDeck 是本地优先的项目发布客户端。打开项目，选择环�
 
 [下载预览版](https://github.com/fz51/ReleaseDeck/releases) · [平台安装与构建](docs/build.md) · [Linux 主机接入和故障恢复](docs/runner.md) · [云端验证](https://github.com/fz51/ReleaseDeck/actions)
 
+[下载两个测试包并逐步验收](docs/acceptance.md) · [开发接续说明](docs/handoff.md)
+
 ## 第一次发布
 
 1. 在桌面或手机新建项目。默认创建 **开发、测试、灰度、生产**，也可以添加验收等自定义环境。灰度和生产在变更前需要输入环境名称。

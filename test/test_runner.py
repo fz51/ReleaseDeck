@@ -66,6 +66,21 @@ class RunnerTest(unittest.TestCase):
     def rollback(self, expected, **kwargs):
         return self.request("rollback", expected=expected, requestId=uuid.uuid4().hex, **kwargs)
 
+    def test_public_acceptance_packages_and_environment_isolation(self):
+        # 直接使用 README 提供的制品，保证用户验收路径和回归测试一致。
+        fixtures = Path(__file__).parent / "fixtures"
+        files = [(fixtures / f"site-{version}.zip").read_bytes() for version in ("v1", "v2")]
+        self.deployed(files[0], "v1", "", "site-v1.zip")
+        self.deployed(files[1], "v2", "v1", "site-v2.zip")
+        second = self.upload(files[1], "v2", "", "site-v2.zip")
+        second["target"] = "测试环境"
+        self.assertFalse(self.request(**second)["ok"])
+        self.assertTrue(self.request(root="~/test", **second)["ok"])
+        self.assertTrue(self.rollback("v2")["ok"])
+        for folder, version in ((self.root, "v1"), (self.home / "test", "v2")):
+            self.assertEqual((folder / "current/version.txt").read_text().strip(), version)
+            self.assertIn(f"<h1>{version}</h1>", (folder / "current/index.html").read_text())
+
     def test_real_stdin_stdout_contract(self):
         # 与 SSH 客户端一致，执行 python3 -c 并将参数单独写入 stdin。
         raw = dict(self.base, **self.upload(name="中文 '名.jar"))
