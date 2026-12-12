@@ -1,0 +1,170 @@
+name: ReleaseDeck previews
+
+on:
+  workflow_dispatch:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['v*.*.*-preview.*']
+
+# 构建阶段只读源码，仅预发布任务可以创建 GitHub Release。
+permissions:
+  contents: read
+
+env:
+  FLUTTER_VERSION: '3.16.9'
+
+jobs:
+  verify:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+      - run: flutter analyze
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: 安装回环 SSH 验证依赖
+        run: python3 -m pip install "asyncssh>=2.20,<3" "bcrypt>=4,<6"
+      - name: 验证桌面与手机界面、真实 SSH 和 SFTP 通信
+        run: RELEASEDECK_SSH_TEST_PYTHON="$(command -v python3)" flutter test
+      - name: 测试部署执行器
+        run: python3 -m unittest discover -s test -p 'test_*.py'
+
+  preview:
+    needs: verify
+    # 主分支与合并请求仅验证。预览标签推送或手动触发时生成五端包。
+    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: android
+            runner: ubuntu-22.04
+            artifact: ReleaseDeck-android-preview.apk
+          - target: linux
+            runner: ubuntu-22.04
+            artifact: ReleaseDeck-linux-x64.tar.gz
+          - target: windows
+            runner: windows-2022
+            artifact: ReleaseDeck-windows-x64.zip
+          - target: macos
+            runner: macos-15
+            artifact: ReleaseDeck-macos.zip
+          - target: ios
+            runner: macos-15
+            artifact: ReleaseDeck-ios-simulator.zip
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    env:
+      ARTIFACT: ${{ matrix.artifact }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v5
+        if: matrix.target == 'android'
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: 安装 Linux 构建依赖
+        if: matrix.target == 'linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y clang cmake ninja-build pkg-config libgtk-3-dev
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+      - run: flutter pub get
+
+      - name: 生成 Android 预览包
+        if: matrix.target == 'android'
+        run: |
+          # 仅使用本次运行生成的 Android 调试签名。
+          flutter config --jdk-dir "$JAVA_HOME"
+          flutter build apk --release
+          cp build/app/outputs/flutter-apk/app-release.apk "$ARTIFACT"
+
+      - name: 生成 Linux 桌面包
+        if: matrix.target == 'linux'
+        run: |
+          flutter build linux --release
+          tar -czf "$ARTIFACT" -C build/linux/x64/release bundle
+
+      - name: 生成 Windows 桌面包
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          flutter build windows --release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath $env:ARTIFACT
+
+      - name: 生成 macOS 桌面包
+        if: matrix.target == 'macos'
+        run: |
+          flutter build macos --release
+          ditto -c -k --keepParent build/macos/Build/Products/Release/ReleaseDeck.app "$ARTIFACT"
+
+      - name: 生成 iOS 模拟器包
+        if: matrix.target == 'ios'
+        run: |
+          # 面向 Xcode 模拟器，不能安装到 iPhone 真机。
+          flutter build ios --debug --simulator
+          ditto -c -k --keepParent build/ios/iphonesimulator/Runner.app "$ARTIFACT"
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - name: 校验压缩包及关键程序文件
+        run: python .github/workflows/check_package.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: preview-${{ matrix.target }}
+          path: ${{ matrix.artifact }}
+          compression-level: 0
+          if-no-files-found: error
+          retention-days: 14
+
+  prerelease:
+    needs: [verify, preview]
+    # 独立平台失败时，保留其他已验证产物；验证失败和用户取消时禁止发布。
+    if: >-
+      always() && !cancelled() && needs.verify.result == 'success' &&
+      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: preview-*
+          merge-multiple: true
+          path: packages
+      - name: 发布可下载的预览包和 SHA-256 清单
+        working-directory: packages
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # 明确列出允许发布的文件，iOS 模拟器包只保留在 Actions。
+          files=()
+          for package in ReleaseDeck-android-preview.apk ReleaseDeck-linux-x64.tar.gz ReleaseDeck-windows-x64.zip ReleaseDeck-macos.zip; do
+            if [[ -s "$package" ]]; then files+=("$package"); fi
+          done
+          if [[ ${#files[@]} -eq 0 ]]; then
+            echo "::error::没有通过检查的可发布产物"
+            exit 1
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --prerelease --title "ReleaseDeck $GITHUB_REF_NAME" \
+            --notes "仅供测试。附件包含本次成功构建并通过结构检查的平台包，下载后请核对 SHA256SUMS。Android 使用临时调试签名，macOS 未公证，Windows 未做代码签名。iOS 模拟器包仅在 Actions 中提供。安装说明见 docs/build.md。" \
+            "${files[@]}" SHA256SUMS

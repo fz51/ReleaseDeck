@@ -249,9 +249,12 @@ def activate(unit, url):
 
 
 def redact(text):
-    text = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)?\s*)[^\s,]+", r"\1***", text)
-    return re.sub(r"""(?i)((?:password|passwd|token|secret|api[_-]?key)["']?\s*[:=]\s*["']?)[^"'\s,;]+""",
-                  r"\1***", text)
+    # 引号中的值可能包含空格，不能只遮盖第一个单词。
+    key = r"""(?:authorization|password|passwd|token|secret|api[_-]?key)["']?\s*[:=]\s*"""
+    text = re.sub(r"""(?im)(""" + key + r""")(["'])(?:\\.|(?!\2)[^\n\\])*(?:\2|$)""",
+                  r"\1\2***\2", text)
+    text = re.sub(r"(?i)(authorization\s*[:=]\s*(?:bearer|basic)\s+)[^\s,]+", r"\1***", text)
+    return re.sub(r"""(?i)(""" + key + r""")[^"'\s,;]+""", r"\1***", text)
 
 
 def read_logs(req, state):
@@ -299,9 +302,8 @@ def change(req, root, state):
     require(not unit or re.fullmatch(UNIT, unit), "systemd 单元名无效")
     if url:
         parsed = urllib.parse.urlsplit(url)
-        require(parsed.scheme in ("http", "https") and parsed.hostname
-                and not parsed.username and not parsed.password and parsed.port != 0,
-                "就绪检查需要不带凭据的 HTTP(S) 地址")
+        require(parsed.scheme in ("http", "https") and parsed.hostname and parsed.port != 0
+                and not re.search(r"[\s\\@?#]", url), "就绪检查需要不带凭据和参数的 HTTP(S) 地址")
     rid = field(req, "requestId")
     require(re.fullmatch(TOKEN, rid), "请求编号无效")
     # 上传临时路径不参与请求签名。网络断线重传同一请求时复用原结果。
@@ -317,6 +319,7 @@ def change(req, root, state):
     binding = unit.removesuffix(".service")
     if before:
         require(binding == state["unit"], "systemd 单元与已有服务不一致，请核实目标")
+        require(not state.get("requiresHttp") or url, "不能省略已有服务的 HTTP 就绪检查")
     elif unit:
         require_inactive(unit)
     version = field(req, "version")
@@ -382,10 +385,16 @@ def change(req, root, state):
         state["current"] = version
         state["previous"] = before
         state["unit"] = binding
+        state["requiresHttp"] = bool(url)
     if record.get("restored", True):
         state["pending"] = None
     state["history"].insert(0, record)
-    save_state(root, state)
+    try:
+        save_state(root, state)
+    except OSError:
+        # 例如磁盘用尽。不能将只存在于内存中的新版本当作已持久化的成功版本。
+        durable = inspect_root(root, state["target"])
+        return snapshot(durable, ok=False, pending=True, error="写入发布记录失败，请核实主机状态与磁盘空间")
     return snapshot(state, ok=record["ok"], error=record.get("error", ""))
 
 
@@ -419,10 +428,12 @@ def run(req):
         matches = ((current.is_symlink() and os.readlink(current) == "releases/" + expected
                     and current.is_dir() and not (root / "releases" / expected).is_symlink())
                    if expected else not os.path.lexists(current))
+        if not matches or state["pending"]:
+            # 待核实时仍可排障，但查看日志不能把未知状态刷新为允许发布。
+            logs = {"logs": read_logs(req, state)} if action == "logs" else {}
+            return snapshot(state, ok=False, pending=True, error="变更中断或版本指向异常，请人工核实", **logs)
         if action == "logs":
             return snapshot(state, logs=read_logs(req, state))
-        if not matches or state["pending"]:
-            return snapshot(state, ok=False, pending=True, error="变更中断或版本指向异常，请人工核实")
         if writing:
             try:
                 return change(req, root, state)

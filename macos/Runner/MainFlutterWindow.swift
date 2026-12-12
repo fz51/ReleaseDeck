@@ -1,0 +1,38 @@
+import Cocoa
+import FlutterMacOS
+
+class MainFlutterWindow: NSWindow {
+  override func awakeFromNib() {
+    let flutterViewController = FlutterViewController()
+    let windowFrame = self.frame
+    self.contentViewController = flutterViewController
+    self.setFrame(windowFrame, display: true)
+
+    RegisterGeneratedPlugins(registry: flutterViewController)
+
+    // 使用应用进程内的系统选择器，让沙箱只授权读取用户选中的文件。
+    let files = FlutterMethodChannel(
+      name: "dev.releasedeck.app/files", binaryMessenger: flutterViewController.engine.binaryMessenger)
+    files.setMethodCallHandler { [weak self] call, result in
+      guard call.method == "pickFile" else {
+        result(FlutterMethodNotImplemented)
+        return
+      }
+      guard let window = self else {
+        result(nil)
+        return
+      }
+
+      let panel = NSOpenPanel()
+      panel.canChooseDirectories = false
+      panel.canChooseFiles = true
+      panel.allowsMultipleSelection = false
+      panel.beginSheetModal(for: window) { response in
+        // 用户主动取消时不产生错误，也不保留文件访问书签。
+        result(response == .OK ? panel.url?.path : nil)
+      }
+    }
+
+    super.awakeFromNib()
+  }
+}

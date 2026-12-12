@@ -152,6 +152,8 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(self.request()["current"], "v2")
         (self.root / "current").unlink()
         self.assertTrue(self.request()["pending"])
+        self.assertTrue(self.request("logs")["pending"])
+        self.assertFalse(self.request("logs")["ok"])
         self.assertFalse(self.request(**self.upload(version="v3", expected="v2"))["ok"])
 
     def test_automatic_restore_on_health_failure(self):
@@ -203,6 +205,30 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(self.request()["pending"])
         self.assertFalse(self.rollback("v1")["ok"])
 
+    def test_final_save_failure_never_reports_uncommitted_version(self):
+        self.deployed()
+        persist = runner.save_state
+
+        def disk_full(root, state):
+            if state["pending"]:
+                persist(root, state)
+            else:
+                raise OSError("模拟磁盘耗尽")
+
+        with mock.patch.object(runner, "save_state", side_effect=disk_full):
+            failed = self.request(**self.upload(b"v2", "v2", "v1"))
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["pending"])
+        self.assertEqual(failed["current"], "v1")
+        self.assertEqual(self.request()["pendingVersion"], "v2")
+
+    def test_cannot_downgrade_health_check_from_another_client(self):
+        with mock.patch.object(runner, "activate", return_value="http"):
+            result = self.request(**self.upload(), healthUrl="https://localhost/ready")
+        self.assertTrue(result["ok"])
+        self.assertFalse(self.request(**self.upload(version="v2", expected="v1"))["ok"])
+        self.assertEqual(self.request()["current"], "v1")
+
     def test_concurrent_clients_and_log_filter(self):
         self.deployed()
         lock = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY)
@@ -218,6 +244,7 @@ class RunnerTest(unittest.TestCase):
         self.assertEqual(len(result["logs"].splitlines()), 200)
         self.assertNotIn("abc", result["logs"])
         self.assertNotIn("secret-value", result["logs"])
+        self.assertNotIn("value", runner.redact('{"password":"first value","Authorization":"Bearer value"}'))
 
 
 if __name__ == "__main__":
