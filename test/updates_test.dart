@@ -41,12 +41,12 @@ Map<String, dynamic> _release(String tag, {List? assets}) => {
     };
 
 class _Headers extends Fake implements HttpHeaders {
-  final String? location;
-  _Headers([this.location]);
+  final Map<String, String> values;
+  _Headers([this.values = const {}]);
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
   @override
-  String? value(String name) => location;
+  String? value(String name) => values[name.toLowerCase()];
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
@@ -56,8 +56,12 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
   @override
   final HttpHeaders headers;
   _Response(this.chunks,
-      {this.statusCode = 200, this.contentLength = -1, String? redirect})
-      : headers = _Headers(redirect);
+      {this.statusCode = 200,
+      this.contentLength = -1,
+      String? redirect,
+      Map<String, String> fields = const {}})
+      : headers =
+            _Headers({...fields, if (redirect != null) 'location': redirect});
   @override
   bool get isRedirect => statusCode == 302;
   @override
@@ -85,7 +89,7 @@ class _Request extends Fake implements HttpClientRequest {
 
 class _Client extends Fake implements HttpClient {
   _Client(this.responses);
-  final List<HttpClientResponse> responses;
+  final List<Object> responses;
   final seen = <Uri>[];
   @override
   Duration? connectionTimeout;
@@ -94,7 +98,9 @@ class _Client extends Fake implements HttpClient {
   @override
   Future<HttpClientRequest> getUrl(Uri url) async {
     seen.add(url);
-    return _Request(responses.removeAt(0));
+    final item = responses.removeAt(0);
+    if (item is Exception) throw item;
+    return _Request(item as HttpClientResponse);
   }
 
   @override
@@ -174,6 +180,202 @@ void main() {
     ]) {
       expect(select([_release(_tag, assets: assets)]).canDownload, isFalse);
     }
+  });
+
+  group('GitHub 访问限制与临时故障', () {
+    final success = _Response([
+      utf8.encode(jsonEncode([_release(_tag)]))
+    ]);
+    late DateTime now;
+    late _Client client;
+    late ReleaseUpdates service;
+    setUp(() {
+      now = DateTime.utc(2026, 5, 1, 12);
+      client = _Client([]);
+      service = ReleaseUpdates(clientFactory: () => client, now: () => now);
+    });
+    Matcher errorWith(String part) => throwsA(
+        isA<UpdateFailure>().having((e) => e.message, '提示', contains(part)));
+
+    test('429 读取 Retry-After，在恢复时间前再次检查不联网', () async {
+      client.responses.addAll([
+        _Response([], statusCode: 429, fields: {'retry-after': '90'}),
+        success,
+      ]);
+      await expectLater(service.check(_old), errorWith('90 秒'));
+      now = now.add(const Duration(seconds: 89));
+      await expectLater(service.check(_old), errorWith('1 秒'));
+      expect(client.seen, hasLength(1));
+      now = now.add(const Duration(seconds: 1));
+      expect((await service.check(_old)).tag, _tag);
+      expect(client.seen, hasLength(2));
+    });
+
+    test('403 区分权限与额度耗尽，使用较晚的额度重置时间', () async {
+      final reset =
+          now.add(const Duration(minutes: 10)).millisecondsSinceEpoch ~/ 1000;
+      client.responses.addAll([
+        _Response([],
+            statusCode: 403,
+            fields: {
+              'x-ratelimit-remaining': '0',
+              'x-ratelimit-reset': '$reset',
+              'retry-after': '30',
+            }),
+        _Response([], statusCode: 403),
+      ]);
+      await expectLater(service.check(_old), errorWith('10 分钟'));
+      await expectLater(service.check(_old), errorWith('限额'));
+      now = now.add(const Duration(minutes: 10));
+      await expectLater(service.check(_old), errorWith('拒绝访问'));
+      expect(client.seen, hasLength(2));
+    });
+
+    test('503 尊重 HTTP 日期，异常限流头也不会触发重试', () async {
+      client.responses.addAll([
+        _Response([],
+            statusCode: 503,
+            fields: {
+              'retry-after':
+                  HttpDate.format(now.add(const Duration(minutes: 3))),
+            }),
+        _Response([],
+            statusCode: 429, fields: {'retry-after': 'Fri, not a date'}),
+      ]);
+      await expectLater(service.check(_old), errorWith('3 分钟'));
+      now = now.add(const Duration(minutes: 3));
+      await expectLater(service.check(_old), errorWith('60 秒'));
+      expect(client.seen, hasLength(2));
+    });
+
+    test('列表超时仅重试失败页一次，第二次失败提示超时', () async {
+      client.responses.addAll([TimeoutException('slow'), success]);
+      expect((await service.check(_old)).available, isTrue);
+      expect(client.seen.first, client.seen.last);
+      client.responses.addAll([
+        _Response([], statusCode: 503),
+        const SocketException('HTTP connection timed out after 12s')
+      ]);
+      await expectLater(service.check(_old), errorWith('超时'));
+      expect(client.seen, hasLength(4));
+    });
+
+    test('分页共享一次重试机会，取消后不再补发请求', () async {
+      client.responses.addAll([
+        TimeoutException('slow'),
+        _Response([utf8.encode(jsonEncode(List.filled(100, null)))]),
+        _Response([], statusCode: 504),
+        const SocketException('lost'),
+      ]);
+      await expectLater(service.check(_old), errorWith('504'));
+      expect(client.seen, hasLength(3));
+      expect(client.seen.last.queryParameters['page'], '2');
+      final pending = service.check(_old);
+      await Future<void>.delayed(Duration.zero);
+      service.cancel();
+      await expectLater(
+          pending,
+          throwsA(
+              isA<UpdateFailure>().having((e) => e.cancelled, '取消', isTrue)));
+      expect(client.seen, hasLength(4));
+    });
+  });
+
+  group('Windows 更新签名', () {
+    const name = '$_windows.sig';
+    final content = List<int>.generate(64, (i) => 255 - i);
+    final signature = _asset(name, content);
+    final binary = _asset(_windows, _bytes);
+    final sums = _asset('SHA256SUMS', _manifest);
+    UpdateInfo windows(List extras) => select([
+          _release(_tag, assets: [binary, sums, ...extras])
+        ], platform: 'windows');
+
+    test('签名缺失或元数据不合规不影响手动下载，不得获取或跨平台使用', () async {
+      final client = _Client([]);
+      final service =
+          ReleaseUpdates(platform: 'windows', clientFactory: () => client);
+      for (final extras in [
+        [],
+        [signature, signature],
+        [_asset(name, content, tag: _old)],
+        [
+          {
+            ...signature,
+            'browser_download_url':
+                'https://github.com/other/app/releases/download/$_tag/$name'
+          }
+        ],
+        [
+          {...signature, 'size': 63}
+        ],
+        [
+          {...signature, 'size': 65}
+        ],
+        [
+          {...signature, 'digest': 'sha1:bad'}
+        ],
+        [
+          {...signature, 'state': 'new'}
+        ],
+      ]) {
+        final info = windows(extras);
+        expect(info.canDownload, isTrue);
+        expect(info.hasSignature, isFalse);
+        await expectLater(service.signature(info), failure);
+      }
+      final linux = select([
+        _release(_tag, assets: [_asset(_linux, _bytes), sums, signature])
+      ]);
+      expect(linux.hasSignature, isFalse);
+      final other =
+          ReleaseUpdates(platform: 'linux', clientFactory: () => client);
+      await expectLater(other.signature(windows([signature])), failure);
+      expect(client.seen, isEmpty);
+    });
+
+    test('读取同版 64 字节二进制签名，校验可选摘要，不读取其他附件', () async {
+      final client = _Client([
+        _Response([], statusCode: 302, redirect: _cdn),
+        _Response([content.sublist(0, 1), content.sublist(1)],
+            contentLength: 64),
+        _Response([content]),
+      ]);
+      final service =
+          ReleaseUpdates(platform: 'windows', clientFactory: () => client);
+      final info = windows([signature]);
+      expect(info.hasSignature, isTrue);
+      expect(await service.signature(info), content);
+      expect(
+          await service.signature(windows([
+            {...signature, 'digest': null}
+          ])),
+          content);
+      const expected = '$_base/download/$_tag/$name';
+      expect(client.seen.map((u) => u.toString()), [expected, _cdn, expected]);
+    });
+
+    test('拒绝签名正文篡改、截断、超长、异常跳转，附件超时不自动重试', () async {
+      final client = _Client([
+        _Response([content.reversed.toList()]),
+        _Response([content.sublist(1)]),
+        _Response([
+          content,
+          [0]
+        ]),
+        _Response([content], contentLength: 65),
+        _Response([],
+            statusCode: 302, redirect: 'https://example.org/signature'),
+        TimeoutException('slow'),
+      ]);
+      final service =
+          ReleaseUpdates(platform: 'windows', clientFactory: () => client);
+      final info = windows([signature]);
+      for (var i = 0; i < 6; i++) {
+        await expectLater(service.signature(info), failure);
+        expect(client.seen, hasLength(i + 1));
+      }
+    });
   });
 
   group('下载校验', () {

@@ -5,15 +5,18 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'updates.dart';
+import 'windows_installer.dart';
 
 /// 生命周期由工作台管理，关闭设置页后再次打开仍能查看进度。
 class UpdateController extends ChangeNotifier {
   UpdateController(
       {required this.currentTag,
       ReleaseUpdates? updates,
+      WindowsInstaller? installer,
       String? previousTag,
       bool previousFailure = false})
-      : _updates = updates ?? ReleaseUpdates() {
+      : _updates = updates ?? ReleaseUpdates(),
+        _installer = installer ?? const WindowsInstaller() {
     if (previousFailure) {
       notice = '上次检查未成功，请重新检查。';
     } else if (previousTag != null &&
@@ -24,6 +27,16 @@ class UpdateController extends ChangeNotifier {
 
   final String currentTag;
   final ReleaseUpdates _updates;
+  final WindowsInstaller _installer;
+  bool installing = false;
+  bool installerConfigured = false;
+  bool get windows => _installer.supported;
+  bool get canInstall =>
+      windows &&
+      installerConfigured &&
+      _info?.hasSignature == true &&
+      savedPath != null &&
+      !_busy;
   bool _disposed = false;
   bool checking = false;
   bool downloading = false;
@@ -36,7 +49,7 @@ class UpdateController extends ChangeNotifier {
   String? _reminder;
   bool get available => _info?.available == true || _reminder != null;
   String? get latestTag => _info?.tag;
-  bool get _busy => checking || choosing || downloading;
+  bool get _busy => checking || choosing || downloading || installing;
   Uri get _page =>
       _info?.page ?? Uri.parse('https://github.com/fz51/ReleaseDeck/releases');
 
@@ -63,9 +76,11 @@ class UpdateController extends ChangeNotifier {
     checking = true;
     _info = null;
     _reminder = null;
+    installerConfigured = false;
     notifyListeners();
     try {
       _info = await _updates.check(currentTag);
+      installerConfigured = windows && await _installer.configured();
     } catch (e) {
       _failed(e);
     } finally {
@@ -108,6 +123,46 @@ class UpdateController extends ChangeNotifier {
     }
   }
 
+  /// 授权只来自当前设置页的明确确认；网络完成后再次核对路由和保存状态。
+  Future<void> install(
+      {required Future<bool> Function() confirm,
+      required bool Function() allowed}) async {
+    final info = _info;
+    final path = savedPath;
+    if (_disposed ||
+        !canInstall ||
+        info == null ||
+        path == null ||
+        !allowed()) {
+      return;
+    }
+    installing = true;
+    error = notice = null;
+    notifyListeners();
+    try {
+      if (!await confirm() || _disposed || !allowed()) return;
+      if (!await _installer.configured()) {
+        installerConfigured = false;
+        throw const UpdateFailure('未配置可信更新公钥，不能自动安装。请手动核验下载包。');
+      }
+      final signature = await _updates.signature(info);
+      if (signature.length != 64) {
+        throw const UpdateFailure('Windows 更新签名长度无效，已停止安装。');
+      }
+      if (_disposed || !allowed()) return;
+      await _installer.install(
+          packagePath: path, target: info.tag, signature: signature);
+      // 安装器负责验证并发起退出；返回不代表文件替换已经成功。
+    } catch (e) {
+      if (!_disposed) {
+        error = e is UpdateFailure ? e.message : '无法启动安装，请稍后重试或手动更新。';
+      }
+    } finally {
+      installing = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
   void cancel() {
     if (checking || downloading) _updates.cancel();
   }
@@ -122,9 +177,34 @@ class UpdateController extends ChangeNotifier {
 
 class UpdatePanel extends StatelessWidget {
   const UpdatePanel(
-      {super.key, required this.controller, this.chooseDirectory});
+      {super.key,
+      required this.controller,
+      this.chooseDirectory,
+      this.canInstall});
   final UpdateController controller;
   final Future<String?> Function()? chooseDirectory;
+  final bool Function()? canInstall;
+
+  Future<void> _install(BuildContext context) => controller.install(
+      allowed: () => context.mounted && canInstall?.call() == true,
+      confirm: () async =>
+          await showDialog<bool>(
+              context: context,
+              barrierDismissible: false,
+              builder: (dialogContext) => AlertDialog(
+                    title: const Text('退出并安装更新？'),
+                    content: const Text(
+                        '应用将退出，未保存的设置会丢失，请先保存需要保留的更改。安装器会核验可信签名并备份当前程序文件，再替换安装目录；不会强制卸载，也不会删除本机项目配置。若替换失败，请保留备份并手动恢复。'),
+                    actions: [
+                      TextButton(
+                          onPressed: () => Navigator.pop(dialogContext, false),
+                          child: const Text('取消')),
+                      FilledButton(
+                          onPressed: () => Navigator.pop(dialogContext, true),
+                          child: const Text('确认退出并安装')),
+                    ],
+                  )) ??
+          false);
 
   Future<void> _copy(BuildContext context) async {
     String message;
@@ -159,24 +239,26 @@ class UpdatePanel extends StatelessWidget {
         final info = c._info;
         final colors = Theme.of(context).colorScheme;
         final percent = c.downloading ? c._received / info!.size! : 0.0;
-        final active = c.checking || c.downloading;
-        final status = c.checking
-            ? '正在检查更新…'
-            : c.choosing
-                ? '请选择保存目录…'
-                : c.downloading
-                    ? (percent == 1
-                        ? '正在核验 SHA-256…'
-                        : '正在下载  ${(percent * 100).floor()}%')
-                    : c.savedPath != null
-                        ? '已下载并通过 SHA-256 校验'
-                        : c.available
-                            ? c._reminder == null
-                                ? '有新版本  ${info!.tag}'
-                                : '上次发现 ${c._reminder}，请重新检查后下载。'
-                            : info != null
-                                ? '未发现更新'
-                                : null;
+        final active = c.checking || c.downloading || c.installing;
+        final status = c.installing
+            ? '正在准备可信安装…'
+            : c.checking
+                ? '正在检查更新…'
+                : c.choosing
+                    ? '请选择保存目录…'
+                    : c.downloading
+                        ? (percent == 1
+                            ? '正在核验 SHA-256…'
+                            : '正在下载  ${(percent * 100).floor()}%')
+                        : c.savedPath != null
+                            ? '已下载并通过 SHA-256 校验'
+                            : c.available
+                                ? c._reminder == null
+                                    ? '有新版本  ${info!.tag}'
+                                    : '上次发现 ${c._reminder}，请重新检查后下载。'
+                                : info != null
+                                    ? '未发现更新'
+                                    : null;
         final secondary = TextStyle(
             fontSize: 13, height: 1.5, color: colors.onSurfaceVariant);
         return Column(
@@ -217,7 +299,15 @@ class UpdatePanel extends StatelessWidget {
                     Text(
                         '${info.fileName}  ·  ${(info.size! / 1048576).toStringAsFixed(1)} MB',
                         style: secondary),
-                  Text('验证通过后请退出应用，解压到新目录。不会自动安装或覆盖现有文件。', style: secondary),
+                  Text(
+                      c.windows
+                          ? !c.installerConfigured
+                              ? '未配置可信更新公钥，自动安装已禁用。SHA-256 只校验下载完整性，请手动核验并解压到新目录。'
+                              : !info.hasSignature
+                                  ? '该版本缺少可信更新签名，自动安装已禁用。SHA-256 只校验下载完整性，请手动核验并解压到新目录。'
+                                  : 'SHA-256 只校验下载完整性。点击退出并安装后，安装器还会使用内置可信公钥验证签名。'
+                          : '验证通过后请退出应用，解压到新目录。不会自动安装或覆盖现有文件。',
+                      style: secondary),
                 ] else
                   Text(_guide(), style: secondary),
               ],
@@ -226,11 +316,19 @@ class UpdatePanel extends StatelessWidget {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    if (active)
+                    if (active && !c.installing)
                       OutlinedButton(
                           onPressed: c.cancel,
                           child: Text(c.checking ? '取消检查' : '取消下载'))
-                    else if (!c.choosing) ...[
+                    else if (!c.choosing && !c.installing) ...[
+                      if (c.canInstall)
+                        FilledButton.icon(
+                            onPressed: canInstall?.call() == true
+                                ? () => _install(context)
+                                : null,
+                            icon: const Icon(Icons.install_desktop_rounded,
+                                size: 18),
+                            label: const Text('退出并安装')),
                       if (info?.canDownload == true && c.savedPath == null)
                         FilledButton.icon(
                             onPressed: () =>

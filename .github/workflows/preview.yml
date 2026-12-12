@@ -51,6 +51,12 @@ jobs:
         run: RELEASEDECK_SSH_TEST_PYTHON="$(command -v python3)" flutter test
       - name: 测试部署执行器
         run: python3 -m unittest discover -s test -p 'test_*.py'
+      - uses: actions/setup-go@v6
+        with:
+          go-version: 'stable'
+          cache: false
+      - name: 验证更新器签名、暂存、恢复与异常路径
+        run: go -C tools/winupdate test -count=1 -v ./...
       - name: 选择本次构建目标
         id: platforms
         env:
@@ -157,12 +163,25 @@ jobs:
           flutter build linux --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           tar -czf "$ARTIFACT" -C build/linux/x64/release bundle
 
+      - uses: actions/setup-go@v6
+        if: matrix.target == 'windows'
+        with:
+          go-version: 'stable'
+          cache: false
       - name: 生成 Windows 桌面包
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
           flutter build windows --release "--dart-define=RELEASEDECK_TAG=$env:APP_TAG" "--dart-define=RELEASEDECK_BUILD=$env:BUILD_REF"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $bundle = (Resolve-Path build/windows/x64/runner/Release).Path
+          $helper = Join-Path $bundle 'ReleaseDeckUpdate.exe'
+          # 公钥仅可在受审源码里固定。工作流只注入当前发行版本。
+          go -C tools/winupdate build -trimpath -ldflags "-s -w -X main.currentTag=$env:APP_TAG" -o $helper .
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $state = & $helper --status
+          if ($LASTEXITCODE -ne 0 -or $state -notin @('DISABLED', "CONFIGURED $env:APP_TAG")) { throw '更新助手状态错误' }
+          Write-Host "更新助手 $state"
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath $env:ARTIFACT
 
       - name: 从新解压的 Windows 包检查首帧与主窗口
@@ -190,6 +209,14 @@ jobs:
               if (!$app.WaitForExit(5000)) { $app.Kill() }
             }
           }
+
+      - name: Windows 本地更新事务、进程及普通用户安装验收
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $env:RELEASEDECK_WINDOWS_BUNDLE = (Resolve-Path build/windows/x64/runner/Release).Path
+          go -C tools/winupdate test -v -count=1 -timeout 4m ./...
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: 生成 macOS 桌面包
         if: matrix.target == 'macos'

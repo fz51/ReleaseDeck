@@ -34,6 +34,7 @@ class _SettingsPageState extends State<SettingsPage> {
   @override
   void initState() {
     super.initState();
+    widget.updates.addListener(updateChanged);
     final v = widget.initial;
     project =
         widget.deck.projects.where((p) => p.name == v.project).firstOrNull;
@@ -41,8 +42,18 @@ class _SettingsPageState extends State<SettingsPage> {
     service = stage?.services.where((s) => s.name == v.service).firstOrNull;
   }
 
+  void updateChanged() {
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    widget.updates.removeListener(updateChanged);
+    super.dispose();
+  }
+
   Future<void> save() async {
-    if (saving) return;
+    if (saving || widget.updates.installing) return;
     final value = Preferences(
         theme: theme,
         autoCheck: automatic,
@@ -110,13 +121,14 @@ class _SettingsPageState extends State<SettingsPage> {
   Widget build(BuildContext context) {
     final scheme = Theme.of(context).colorScheme;
     return PopScope(
-        canPop: !saving,
+        canPop: !saving && !widget.updates.installing,
         child: Scaffold(
             appBar: AppBar(title: const Text('设置'), actions: [
               Padding(
                   padding: const EdgeInsets.only(right: 16),
                   child: FilledButton(
-                      onPressed: saving ? null : save,
+                      onPressed:
+                          saving || widget.updates.installing ? null : save,
                       child: Text(saving ? '保存中' : '保存设置')))
             ]),
             body: SafeArea(
@@ -230,7 +242,13 @@ class _SettingsPageState extends State<SettingsPage> {
                                               fontSize: 13));
                                     }),
                                 const Divider(height: 28),
-                                UpdatePanel(controller: widget.updates),
+                                UpdatePanel(
+                                    controller: widget.updates,
+                                    canInstall: () =>
+                                        mounted &&
+                                        !saving &&
+                                        ModalRoute.of(context)?.isCurrent ==
+                                            true),
                               ])
                             ]))))));
   }

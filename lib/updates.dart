@@ -21,6 +21,31 @@ class UpdateFailure implements Exception {
   String toString() => message;
 }
 
+class _TemporaryFailure extends UpdateFailure {
+  const _TemporaryFailure(super.message);
+}
+
+bool _timedOut(Object e) =>
+    e is TimeoutException ||
+    (e is SocketException && e.message.toLowerCase().contains('timed out'));
+
+// Retry-After 既可能是等待秒数，也可能是 HTTP 日期。仅使用合法的时间值，
+// 避免将服务端返回的任意字符串回显到更新面板。
+DateTime? _retryDate(String? raw, DateTime now) {
+  if (raw == null) return null;
+  final value = raw.trim();
+  if (RegExp(r'^\d{1,9}$').hasMatch(value)) {
+    return now.add(Duration(seconds: int.parse(value)));
+  }
+  try {
+    return HttpDate.parse(value);
+  } on HttpException {
+    return null;
+  } on ArgumentError {
+    return null;
+  }
+}
+
 // 项目先后采用 preview.2 和 preview-3，不能按 GitHub 返回顺序或标签字典序比较。
 class _Version implements Comparable<_Version> {
   static final _pattern = RegExp(
@@ -76,13 +101,16 @@ class _Asset {
 final class UpdateInfo {
   final String tag;
   final bool available;
-  final _Asset? _package, _sums;
-  const UpdateInfo._(this.tag, this.available, this._package, this._sums);
+  final _Asset? _package, _sums, _signature;
+  const UpdateInfo._(this.tag, this.available, this._package, this._sums,
+      [this._signature]);
 
   Uri get page => Uri.parse('$_repo/releases/tag/$tag');
   String? get fileName => _package?.url.pathSegments.last;
   int? get size => _package?.size;
   bool get canDownload => available && _package != null && _sums != null;
+  // 只表示存在符合要求的附件，不能据此认定签名有效。
+  bool get hasSignature => _signature != null;
 }
 
 String _platform() => switch (Abi.current()) {
@@ -95,12 +123,18 @@ String _platform() => switch (Abi.current()) {
 class ReleaseUpdates {
   final String _system;
   final HttpClient Function() _clientFactory;
+  final DateTime Function() _now;
+  ({DateTime until, String reason})? _pause;
   HttpClient? _client;
   bool _cancelled = false;
   bool _expired = false;
 
-  ReleaseUpdates({String? platform, HttpClient Function()? clientFactory})
+  ReleaseUpdates(
+      {String? platform,
+      HttpClient Function()? clientFactory,
+      DateTime Function()? now})
       : _system = platform ?? _platform(),
+        _now = now ?? DateTime.now,
         _clientFactory = clientFactory ?? (() => HttpClient());
 
   static bool newerTag(String tag, String currentTag) {
@@ -138,11 +172,33 @@ class ReleaseUpdates {
     if (assets is! List || name == null) {
       return UpdateInfo._(tag, newer, null, null);
     }
+    final package = _Asset.find(assets, tag, name, 512 * 1024 * 1024);
+    final signature = package != null && name == _packages['windows']
+        ? _Asset.find(assets, tag, '$name.sig', 64)
+        : null;
     return UpdateInfo._(
         tag,
         newer,
-        _Asset.find(assets, tag, name, 512 * 1024 * 1024),
-        _Asset.find(assets, tag, 'SHA256SUMS', 64 * 1024));
+        package,
+        _Asset.find(assets, tag, 'SHA256SUMS', 64 * 1024),
+        signature?.size == 64 ? signature : null);
+  }
+
+  /// Windows 更新程序另行用内置公钥验签。这里只读取同一版本的二进制签名，
+  /// 不把附件写入文件，也不把传输摘要当成 Ed25519 验签结果。
+  Future<Uint8List> signature(UpdateInfo info) async {
+    final asset = info._signature;
+    if (_system != 'windows' || asset == null) {
+      throw const UpdateFailure('该版本没有可用的 Windows 更新签名。');
+    }
+    return _run(const Duration(seconds: 45), () async {
+      final bytes = await _bytes(asset.url, 64, expected: 64);
+      if (asset.digest != null &&
+          sha256.convert(bytes).toString() != asset.digest) {
+        throw const UpdateFailure('Windows 更新签名附件的 SHA-256 校验失败。');
+      }
+      return bytes;
+    });
   }
 
   void cancel() {
@@ -155,8 +211,54 @@ class ReleaseUpdates {
     if (_expired) throw const UpdateFailure('更新请求超时，请稍后重试。');
   }
 
+  void _checkPause() {
+    final pause = _pause;
+    if (pause == null) return;
+    final delay = pause.until.difference(_now());
+    if (delay <= Duration.zero) {
+      _pause = null;
+      return;
+    }
+    final seconds =
+        (delay.inMicroseconds / Duration.microsecondsPerSecond).ceil();
+    final wait = seconds < 120 ? '$seconds 秒' : '${(seconds / 60).ceil()} 分钟';
+    throw UpdateFailure('${pause.reason}，请在 $wait 后重试，或查看官方发布页。');
+  }
+
+  void _respectLimits(HttpClientResponse response) {
+    final code = response.statusCode;
+    final headers = response.headers;
+    final retry = headers.value(HttpHeaders.retryAfterHeader);
+    if (code != 403 && code != 429 && retry == null) return;
+    final now = _now();
+    var until = _retryDate(retry, now);
+    final exhausted = headers.value('x-ratelimit-remaining') == '0';
+    if (exhausted) {
+      final reset = int.tryParse(headers.value('x-ratelimit-reset') ?? '');
+      if (reset != null && reset > 0 && reset <= 8640000000000) {
+        final date = DateTime.fromMillisecondsSinceEpoch(reset * 1000);
+        if (until == null || date.isAfter(until)) until = date;
+      }
+    }
+    final limited = code == 429 || exhausted || (code == 403 && retry != null);
+    final reason = limited
+        ? 'GitHub 请求已达限额'
+        : code == 403
+            ? 'GitHub 拒绝访问'
+            : 'GitHub 暂时无法响应';
+    // 没有有效恢复时间时也暂停一分钟，不自动重试限流响应。
+    _pause = (
+      until: until != null && until.isAfter(now)
+          ? until
+          : now.add(const Duration(minutes: 1)),
+      reason: '$reason（HTTP $code）'
+    );
+    _checkPause();
+  }
+
   Future<T> _run<T>(Duration limit, Future<T> Function() operation) async {
     if (_client != null) throw const UpdateFailure('已有更新任务正在进行。');
+    _checkPause();
     _cancelled = _expired = false;
     final client = _clientFactory()
       ..connectionTimeout = const Duration(seconds: 12)
@@ -171,7 +273,7 @@ class ReleaseUpdates {
     } on Exception catch (e) {
       _ensureActive();
       if (e is UpdateFailure) rethrow;
-      if (e is TimeoutException) throw const UpdateFailure('更新请求超时，请稍后重试。');
+      if (_timedOut(e)) throw const UpdateFailure('连接 GitHub 超时，请检查网络后重试。');
       if (e is FileSystemException) {
         throw const UpdateFailure('无法保存更新，请检查目录权限和剩余空间。');
       }
@@ -187,10 +289,28 @@ class ReleaseUpdates {
   Future<UpdateInfo> check(String currentTag) =>
       _run(const Duration(seconds: 45), () async {
         final releases = <dynamic>[];
+        var retried = false;
         for (var page = 1; page <= 10; page++) {
           final suffix = page == 1 ? '' : '&page=$page';
           final uri = Uri.parse('$_api?per_page=100$suffix');
-          final bytes = await _bytes(uri, 4 * 1024 * 1024);
+          // 一次检查共享一次重试机会，只重读失败的那一页，不重试附件和限流响应。
+          Future<Uint8List> readPage() => _bytes(uri, 4 * 1024 * 1024);
+          Uint8List bytes;
+          try {
+            bytes = await readPage();
+          } on Exception catch (e) {
+            _ensureActive();
+            if (retried ||
+                !(e is SocketException ||
+                    e is TimeoutException ||
+                    e is _TemporaryFailure)) {
+              rethrow;
+            }
+            retried = true;
+            await Future<void>.delayed(const Duration(milliseconds: 500));
+            _ensureActive();
+            bytes = await readPage();
+          }
           final records = jsonDecode(utf8.decode(bytes));
           if (records is! List) throw const FormatException();
           releases.addAll(records);
@@ -215,8 +335,11 @@ class ReleaseUpdates {
       _ensureActive();
       final status = response.statusCode;
       if (status == 200) return response;
-      if (status == 403 || status == 429) {
-        throw const UpdateFailure('GitHub 暂时限制访问，请稍后重试。');
+      if (status >= 400) _respectLimits(response);
+      if (const {408, 502, 503, 504}.contains(status)) {
+        await response.listen(null).cancel();
+        final reason = status == 408 || status == 504 ? '响应超时' : '服务暂不可用';
+        throw _TemporaryFailure('GitHub $reason（HTTP $status），请稍后重试。');
       }
       if (!response.isRedirect || !asset) {
         throw UpdateFailure('GitHub 响应异常（HTTP $status）。');

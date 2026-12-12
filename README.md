@@ -2,9 +2,9 @@
 
 ReleaseDeck 是本地优先的项目发布客户端。打开项目，选择环境和服务，查看远端版本，发布 ZIP 或单个文件，也可以查看日志、回退到上一个验证成功的版本。个人使用无需注册账号或部署控制台。
 
-**审查中的开发版**　当前代码从 [v0.1.0-preview-3](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-3) 接续。该公开包没有这里的新工作台、设置及更新检查。原生五端新包和签名升级尚未验收。请先看[验收清单与未完成项](docs/acceptance-status.md)。
+**首次升级**　从 preview-3 或更早版本迁移时，请在 GitHub Releases 手动下载新预览包。新版设置页显示实际发行版本与构建标识。当前未启用签名自动安装，请保留旧程序和配置。详见[验收清单](docs/acceptance-status.md)和[Windows 更新与恢复](docs/windows-update.md)。
 
-[下载已发布的预览版](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-3) · [平台安装与构建](docs/build.md) · [Linux 主机接入和故障恢复](docs/runner.md) · [云端验证](https://github.com/fz51/ReleaseDeck/actions)
+[下载已发布的预览版](https://github.com/fz51/ReleaseDeck/releases) · [平台安装与构建](docs/build.md) · [Linux 主机接入和故障恢复](docs/runner.md) · [云端验证](https://github.com/fz51/ReleaseDeck/actions)
 
 [下载两个测试包并逐步验收](docs/acceptance.md) · [开发接续说明](docs/handoff.md)
 
@@ -34,7 +34,7 @@ ReleaseDeck 是本地优先的项目发布客户端。打开项目，选择环�
 
 ## 开发与验证
 
-工程使用 Flutter 3.16.9 和 Dart 3.2.6。常规回归和打包见[构建说明](docs/build.md)。在 macOS 或 Linux 的项目根目录可以运行完整的隔离 SSH、SFTP 和断网测试。
+工程使用 Flutter 3.16.9 和 Dart 3.2.6，独立的 Windows 更新助手使用 Go 1.24+ 标准库。常规回归和打包见[构建说明](docs/build.md)。在 macOS 或 Linux 的项目根目录可以运行完整的隔离 SSH、SFTP 和断网测试。
 
 ```sh
 flutter pub get
@@ -43,6 +43,7 @@ python3 -m venv build/transport-venv
 build/transport-venv/bin/python3 -m pip install 'asyncssh>=2.20,<3' 'bcrypt>=4,<6'
 RELEASEDECK_SSH_TEST_PYTHON=build/transport-venv/bin/python3 flutter test
 python3 -B -m unittest discover -s test -p 'test_*.py'
+go -C tools/winupdate test -count=1 ./...
 ```
 
 集成测试在本机临时目录创建 SSH 服务和随机凭据，只监听回环地址，结束后关闭。双环境回归通过实际的本机 HTTP 服务验证 503 失败、恢复和回退。systemd 只做模拟测试。

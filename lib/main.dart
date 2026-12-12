@@ -403,7 +403,7 @@ class _DashboardState extends State<Dashboard> {
 
   /// 每次请求重新建连，只有同一 SSH 端点可暂时复用认证材料。
   Future<void> run(String action) async {
-    if (busy || target == null) return;
+    if (busy || inSettings || target == null) return;
     final t = target!, s = t.service;
     final key = (t.project.name, s.name);
     final outstanding = deck.receiptFor(t);

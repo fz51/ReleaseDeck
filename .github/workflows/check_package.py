@@ -246,6 +246,7 @@ def check_package(path):
             assets = "bundle/data/flutter_assets"
         elif platform == WINDOWS:
             _pe(read, "ReleaseDeck.exe", dll=False)
+            _pe(read, "ReleaseDeckUpdate.exe", dll=False)
             _pe(read, "flutter_windows.dll", dll=True)
             _elf(read, "data/app.so", 62, b"x64 windows")
             _icu(read, "data/icudtl.dat")

@@ -74,6 +74,7 @@ def linux():
 def windows():
     return {
         "ReleaseDeck.exe": pe(),
+        "ReleaseDeckUpdate.exe": pe(),
         "flutter_windows.dll": pe(dll=True),
         "data/app.so": elf(62, b"x64 windows"),
         "data/icudtl.dat": ICU,
@@ -179,7 +180,7 @@ class PackageTests(unittest.TestCase):
         self.reject(package.WINDOWS, files, "源码不一致")
 
     def test_windows_pe_kind_arch_and_aot_target(self):
-        for name, data in (("ReleaseDeck.exe", pe(True)), ("flutter_windows.dll", pe()),
+        for name, data in (("ReleaseDeck.exe", pe(True)), ("ReleaseDeckUpdate.exe", pe(True)), ("flutter_windows.dll", pe()),
                            ("ReleaseDeck.exe", pe().replace(b"\x64\x86", b"\x64\xaa"))):
             self.reject(package.WINDOWS, {**windows(), name: data}, "Windows x64")
         self.reject(package.WINDOWS, {**windows(), "data/app.so": elf(62, b"x64 linux")}, "快照")
