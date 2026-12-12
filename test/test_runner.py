@@ -270,6 +270,27 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(self.request(**self.upload(version="v3", expected="v1"))["ok"])
         self.assertIn("恢复失败", self.request("logs")["logs"])
 
+    def test_failed_rollback_cannot_reactivate_modified_original(self):
+        self.deployed()
+        self.deployed(b"v2", "v2", "v1")
+
+        def unhealthy(unit, url):
+            # 就绪检查期间，原版本被其他进程改写，不能自动切回并重启它。
+            (self.root / "releases/v2/app.jar").write_bytes(b"changed")
+            raise ValueError("就绪检查失败")
+
+        with mock.patch.object(runner, "activate", side_effect=unhealthy) as activate:
+            failed = self.rollback("v2")
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["pending"])
+        self.assertEqual(activate.call_count, 1)
+        self.assertEqual((self.root / "current/app.jar").read_bytes(), b"binary")
+        self.assertFalse(self.request(**self.upload(b"v3", "v3", "v2"))["ok"])
+        logs = self.request("logs", logFile=str(self.home / "missing.log"))
+        self.assertFalse(logs["ok"])
+        self.assertTrue(logs["pending"])
+        self.assertEqual(logs["pendingRequestId"], failed["pendingRequestId"])
+
     def test_interrupted_process_leaves_pending(self):
         self.deployed()
         request = self.upload(b"v2", "v2", "v1")
@@ -327,6 +348,142 @@ class RunnerTest(unittest.TestCase):
         self.assertTrue(result["ok"])
         self.assertFalse(self.request(**self.upload(version="v2", expected="v1"))["ok"])
         self.assertEqual(self.request()["current"], "v1")
+
+    def test_health_check_cannot_switch_to_another_environment(self):
+        dev = "http://localhost:8010/ready"
+        prod = "http://localhost:8020/ready"
+        with mock.patch.object(runner, "activate", return_value="http") as activate:
+            self.assertTrue(self.request(**self.upload(), healthUrl=dev)["ok"])
+            second = self.request(**self.upload(b"v2", "v2", "v1"), healthUrl=dev)
+            self.assertTrue(second["ok"])
+            rejected = self.request(**self.upload(b"v3", "v3", "v2"), healthUrl=prod)
+            self.assertFalse(rejected["ok"])
+            self.assertFalse(self.rollback("v2", healthUrl=prod)["ok"])
+            self.assertEqual(activate.call_count, 2)
+            self.assertEqual(self.request()["history"], second["history"])
+            self.assertFalse((self.root / "releases/v3").exists())
+            self.assertTrue(self.rollback("v2", healthUrl=dev)["ok"])
+        self.assertNotIn(dev, (self.root / runner.STATE_FILE).read_text())
+
+    def test_legacy_http_binding_upgraded_only_on_success(self):
+        dev = "http://localhost:8010/ready"
+        prod = "http://localhost:8020/ready"
+        self.deployed()
+        marker = self.root / runner.STATE_FILE
+        legacy = json.loads(marker.read_text())
+        legacy["requiresHttp"] = True
+        marker.write_text(json.dumps(legacy))
+        with mock.patch.object(runner.urllib.request, "build_opener") as builder:
+            self.assertEqual(self.request(healthUrl=dev)["runtime"], "unverified")
+            builder.assert_not_called()
+        with mock.patch.object(runner, "activate", side_effect=[ValueError("检查失败"), "http"]):
+            self.assertFalse(self.request(**self.upload(b"v2", "v2", "v1"), healthUrl=dev)["ok"])
+        with mock.patch.object(runner, "activate", return_value="http"):
+            self.assertFalse(self.request(**self.upload(b"v3", "v3", "v1"))["ok"])
+            self.assertTrue(self.request(**self.upload(b"v3", "v3", "v1"), healthUrl=prod)["ok"])
+            self.assertFalse(self.rollback("v3", healthUrl=dev)["ok"])
+            self.assertTrue(self.rollback("v3", healthUrl=prod)["ok"])
+
+    def test_status_probe_uses_only_matching_bindings_and_never_writes(self):
+        config = dict(unit="demo.service", healthUrl="http://localhost:8010/ready")
+        with mock.patch.object(runner, "require_inactive"), \
+                mock.patch.object(runner, "activate", return_value="http"):
+            self.assertTrue(self.request(**self.upload(), **config)["ok"])
+        marker = self.root / runner.STATE_FILE
+        original = marker.read_bytes()
+        with mock.patch.object(runner, "systemd", return_value=True) as service, \
+                mock.patch.object(runner.urllib.request, "build_opener") as builder, \
+                mock.patch.object(runner, "save_state") as save:
+            self.assertEqual(self.request(**dict(config, unit="other"))["runtime"], "unverified")
+            self.assertEqual(self.request(unit="demo")["runtime"], "unverified")
+            self.assertEqual(self.request(unit="demo", healthUrl="http://localhost:8020/ready")["runtime"],
+                             "unverified")
+            self.assertNotIn("runtime", self.request("logs", healthUrl=config["healthUrl"]))
+            service.assert_not_called()
+            builder.assert_not_called()
+            get = builder.return_value.open
+            response = mock.MagicMock()
+            response.__enter__.return_value.status = 204
+            get.side_effect = [response, TimeoutError()]
+            self.assertEqual(self.request(**config)["runtime"], "http_ok")
+            timed_out = self.request(**config)
+            self.assertEqual(timed_out["runtime"], "unhealthy")
+            self.assertTrue(timed_out["ok"])
+            self.assertEqual(timed_out["current"], "v1")
+            self.assertEqual(get.call_args_list, [mock.call(config["healthUrl"], timeout=3)] * 2)
+            service.return_value = False
+            self.assertEqual(self.request(**config)["runtime"], "unhealthy")
+            self.assertEqual(get.call_count, 2)
+            self.assertEqual(service.call_args_list, [mock.call("is-active", "demo.service")] * 3)
+            save.assert_not_called()
+        self.assertEqual(marker.read_bytes(), original)
+
+    def test_status_probe_skips_unpublished_files_and_pending_units(self):
+        with mock.patch.object(runner, "systemd") as service, \
+                mock.patch.object(runner, "require_inactive"), \
+                mock.patch.object(runner, "activate", return_value="systemd"):
+            self.assertEqual(self.request(unit="demo")["runtime"], "unverified")
+            self.deployed()
+            self.assertEqual(self.request()["runtime"], "files")
+            target = dict(root="~/unit", unit="demo")
+            self.assertTrue(self.request(**self.upload(), **target)["ok"])
+            service.assert_not_called()
+            service.side_effect = [True, subprocess.TimeoutExpired("systemctl", 4)]
+            self.assertEqual(self.request(**target)["runtime"], "systemd_active")
+            self.assertEqual(self.request(**target)["runtime"], "unhealthy")
+            (self.home / "unit/current").unlink()
+            pending = self.request(**target)
+            self.assertEqual(pending["runtime"], "unverified")
+            self.assertTrue(pending["pending"])
+            self.assertEqual(service.call_count, 2)
+
+    def test_journal_is_scoped_to_bound_unit(self):
+        with mock.patch.object(runner, "require_inactive"), \
+                mock.patch.object(runner, "activate", return_value="systemd"):
+            self.assertTrue(self.request(**self.upload(), unit="demo.service")["ok"])
+        journal = subprocess.CompletedProcess([], 0, stdout=b"ok\n")
+        with mock.patch.object(runner.subprocess, "run", return_value=journal) as read:
+            self.assertFalse(self.request("logs", unit="prod.service")["ok"])
+            read.assert_not_called()
+            self.assertEqual(self.request("logs", unit="demo")["logs"], "ok")
+            read.assert_called_once()
+
+    def test_runtime_probe_and_change_cannot_mix_versions(self):
+        config = dict(healthUrl="http://localhost:8010/ready")
+        with mock.patch.object(runner, "activate", return_value="http"):
+            first = self.request(**self.upload(), **config)
+        self.assertTrue(first["ok"])
+        upload = self.upload(b"v2", "v2", "v1")
+
+        # 每次请求都独立打开目录。探测过程中另一连接不能切换版本，反向亦然。
+        def during_status(unit, url):
+            self.assertTrue(self.request(**upload, **config)["busy"])
+            return True
+
+        def during_change(unit, url):
+            for action in ("status", "logs"):
+                result = self.request(action, **config)
+                self.assertTrue(result["busy"])
+                self.assertNotIn("runtime", result)
+            return "http"
+
+        with mock.patch.object(runner, "probe", side_effect=during_status):
+            status = self.request(**config)
+        self.assertEqual((status["current"], status["runtime"]), ("v1", "http_ok"))
+        with mock.patch.object(runner, "activate", side_effect=during_change):
+            second = self.request(**upload, **config)
+        self.assertTrue(second["ok"], second)
+        self.assertEqual(second["current"], "v2")
+
+    def test_log_byte_limit_and_redaction_survive_truncated_lines(self):
+        self.deployed()
+        log = self.home / "service.log"
+        log.write_bytes(b"token=" + b"x" * runner.LOG_BYTES + b"\nhealthy\n")
+        self.assertEqual(self.request("logs", logFile=str(log))["logs"], "healthy")
+        log.write_bytes(b"bad \xff\n" * 100 + b"z" * (runner.LOG_BYTES - 600))
+        tail = self.request("logs", logFile=str(log))["logs"]
+        self.assertLessEqual(len(tail.encode()), runner.LOG_BYTES)
+        self.assertTrue(tail.endswith("z" * 100))
 
     def test_concurrent_clients_and_log_filter(self):
         self.deployed()

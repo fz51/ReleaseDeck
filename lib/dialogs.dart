@@ -56,7 +56,7 @@ Future<Stage?> nameDialog(BuildContext context, Iterable<String> names,
                                       hintText:
                                           project ? '例如  订单中心' : '例如  客户验收'),
                                   onFieldSubmitted: (_) => save(),
-                                  onChanged: (s) => name = s,
+                                  onChanged: (s) => update(() => name = s),
                                   validator: (s) => labelError(s ?? '', names)),
                               const SizedBox(height: 16),
                               if (project)
@@ -65,9 +65,15 @@ Future<Stage?> nameDialog(BuildContext context, Iterable<String> names,
                                 SwitchListTile(
                                     contentPadding: EdgeInsets.zero,
                                     title: const Text('操作保护'),
-                                    subtitle: const Text('发布和回退前需输入环境名'),
-                                    value: guarded,
-                                    onChanged: (v) => update(() => guarded = v))
+                                    subtitle: Text(
+                                        Stage.requiresProtection(name)
+                                            ? '灰度和生产必须输入环境名确认发布和回退'
+                                            : '发布和回退前需输入环境名'),
+                                    value: guarded ||
+                                        Stage.requiresProtection(name),
+                                    onChanged: Stage.requiresProtection(name)
+                                        ? null
+                                        : (v) => update(() => guarded = v))
                             ]))),
                 actions: [
                   TextButton(

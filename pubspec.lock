@@ -185,7 +185,7 @@ packages:
     source: hosted
     version: "1.8.3"
   path_provider_linux:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: path_provider_linux
       sha256: f7a1fe3a634fe7734c8d3f2766ad746ae2a2884abe22e241a8b301bf5cac3279
@@ -265,7 +265,7 @@ packages:
     source: hosted
     version: "2.5.0"
   shared_preferences_linux:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: shared_preferences_linux
       sha256: "2ba0510d3017f91655b7543e9ee46d48619de2a2af38e5c790423f7007c7ccc1"
@@ -273,7 +273,7 @@ packages:
     source: hosted
     version: "2.4.0"
   shared_preferences_platform_interface:
-    dependency: transitive
+    dependency: "direct dev"
     description:
       name: shared_preferences_platform_interface
       sha256: "57cbf196c486bc2cf1f02b85784932c6094376284b3ad5779d1b1c6c6a816b80"

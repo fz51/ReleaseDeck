@@ -8,6 +8,10 @@ on:
         type: choice
         default: all
         options: [all, android, linux, windows, macos, ios]
+      preview_number:
+        description: 可选，指定待验证的预览序号，留空标记为开发构建
+        type: string
+        required: false
   pull_request:
   push:
     branches: [main]
@@ -26,6 +30,8 @@ jobs:
     timeout-minutes: 20
     outputs:
       platforms: ${{ steps.platforms.outputs.matrix }}
+      app_tag: ${{ steps.platforms.outputs.app_tag }}
+      build_ref: ${{ steps.platforms.outputs.build_ref }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -49,9 +55,22 @@ jobs:
         id: platforms
         env:
           PLATFORM: ${{ inputs.platform || 'all' }}
+          PREVIEW_NUMBER: ${{ inputs.preview_number }}
         run: |
           python3 - <<'PYTHON'
-          import json, os
+          import json, os, re
+          from pathlib import Path
+          version = re.search(r'^version: (\d+\.\d+\.\d+)\+\d+$', Path('pubspec.yaml').read_text(), re.M).group(1)
+          number = os.environ.get('PREVIEW_NUMBER', '')
+          tag = ''
+          if os.environ['GITHUB_REF_TYPE'] == 'tag':
+              tag = os.environ['GITHUB_REF_NAME']
+              if not re.fullmatch('v' + re.escape(version) + r'-preview[.-][1-9]\d{0,8}', tag):
+                  raise SystemExit('预览标签与应用版本不匹配')
+          elif number:
+              if not re.fullmatch(r'[1-9]\d{0,8}', number):
+                  raise SystemExit('预览序号需要 1–9 位正整数')
+              tag = f'v{version}-preview-{number}'
           targets = [
               ('android', 'ubuntu-22.04', 'ReleaseDeck-android-preview.apk'),
               ('linux', 'ubuntu-22.04', 'ReleaseDeck-linux-x64.tar.gz'),
@@ -64,6 +83,8 @@ jobs:
           if not selected:
               raise SystemExit('未找到构建平台')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
+              print('app_tag=' + tag, file=output)
+              print('build_ref=' + os.environ['GITHUB_SHA'][:10], file=output)
               print('matrix=' + json.dumps(selected), file=output)
           PYTHON
 
@@ -79,6 +100,8 @@ jobs:
     timeout-minutes: 45
     env:
       ARTIFACT: ${{ matrix.artifact }}
+      APP_TAG: ${{ needs.verify.outputs.app_tag }}
+      BUILD_REF: ${{ needs.verify.outputs.build_ref }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -125,34 +148,60 @@ jobs:
         run: |
           # 仅使用本次运行生成的 Android 调试签名。
           flutter config --jdk-dir "$JAVA_HOME"
-          flutter build apk --release
+          flutter build apk --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           cp build/app/outputs/flutter-apk/app-release.apk "$ARTIFACT"
 
       - name: 生成 Linux 桌面包
         if: matrix.target == 'linux'
         run: |
-          flutter build linux --release
+          flutter build linux --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           tar -czf "$ARTIFACT" -C build/linux/x64/release bundle
 
       - name: 生成 Windows 桌面包
         if: matrix.target == 'windows'
         shell: pwsh
         run: |
-          flutter build windows --release
+          flutter build windows --release "--dart-define=RELEASEDECK_TAG=$env:APP_TAG" "--dart-define=RELEASEDECK_BUILD=$env:BUILD_REF"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Compress-Archive -Path build/windows/x64/runner/Release/* -DestinationPath $env:ARTIFACT
+
+      - name: 从新解压的 Windows 包检查首帧与主窗口
+        if: matrix.target == 'windows'
+        shell: pwsh
+        run: |
+          $folder = Join-Path $env:RUNNER_TEMP "ReleaseDeck 启动验收"
+          Expand-Archive -LiteralPath $env:ARTIFACT -DestinationPath $folder
+          $app = Start-Process -FilePath (Join-Path $folder 'ReleaseDeck.exe') -WorkingDirectory $folder -PassThru
+          try {
+            # 本仓库 Windows 启动器在 Flutter 第一帧后才调用 Show。
+            $until = [DateTime]::UtcNow.AddSeconds(45)
+            do {
+              Start-Sleep -Milliseconds 500
+              $app.Refresh()
+              if ($app.HasExited) { throw "启动器提前退出，退出码 $($app.ExitCode)" }
+            } until (($app.MainWindowHandle -ne 0 -and $app.MainWindowTitle -eq 'ReleaseDeck') -or [DateTime]::UtcNow -ge $until)
+            if ($app.MainWindowHandle -eq 0 -or $app.MainWindowTitle -ne 'ReleaseDeck' -or !$app.Responding) {
+              throw '未检测到可响应的 ReleaseDeck 主窗口'
+            }
+            Write-Host "ReleaseDeck 首帧、窗口标题及消息响应已检查。"
+          } finally {
+            if (!$app.HasExited) {
+              [void]$app.CloseMainWindow()
+              if (!$app.WaitForExit(5000)) { $app.Kill() }
+            }
+          }
 
       - name: 生成 macOS 桌面包
         if: matrix.target == 'macos'
         run: |
-          flutter build macos --release
+          flutter build macos --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           ditto -c -k --keepParent build/macos/Build/Products/Release/ReleaseDeck.app "$ARTIFACT"
 
       - name: 生成 iOS 模拟器包
         if: matrix.target == 'ios'
         run: |
           # 面向 Xcode 模拟器，不能安装到 iPhone 真机。
-          flutter build ios --debug --simulator
+          flutter build ios --debug --simulator "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           ditto -c -k --keepParent build/ios/iphonesimulator/Runner.app "$ARTIFACT"
 
       - uses: actions/setup-python@v5
@@ -170,9 +219,9 @@ jobs:
 
   prerelease:
     needs: [verify, preview]
-    # 独立平台失败时，保留其他已验证产物；验证失败和用户取消时禁止发布。
+    # 分支构建只保留附件。标签构建也必须等全部平台验证成功后才能公开发布。
     if: >-
-      always() && !cancelled() && needs.verify.result == 'success' &&
+      success() && needs.verify.result == 'success' && needs.preview.result == 'success' &&
       startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.') &&
       (inputs.platform == 'all' || github.event_name == 'push')
     runs-on: ubuntu-22.04
@@ -193,14 +242,15 @@ jobs:
           # 明确列出允许发布的文件，iOS 模拟器包只保留在 Actions。
           files=()
           for package in ReleaseDeck-android-preview.apk ReleaseDeck-linux-x64.tar.gz ReleaseDeck-windows-x64.zip ReleaseDeck-macos.zip; do
-            if [[ -s "$package" ]]; then files+=("$package"); fi
+            [[ -s "$package" ]] || { echo "::error::缺少 $package"; exit 1; }
+            files+=("$package")
           done
-          if [[ ${#files[@]} -eq 0 ]]; then
-            echo "::error::没有通过检查的可发布产物"
+          if [[ ! -s ReleaseDeck-ios-simulator.zip ]]; then
+            echo "::error::缺少经过验证的 iOS 模拟器包"
             exit 1
           fi
           sha256sum "${files[@]}" > SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --prerelease --title "ReleaseDeck $GITHUB_REF_NAME" \
-            --notes "仅供测试。附件包含本次成功构建并通过结构检查的平台包，下载后请核对 SHA256SUMS。Android 使用临时调试签名，macOS 未公证，Windows 未做代码签名。iOS 模拟器包仅在 Actions 中提供。安装说明见 docs/build.md。" \
+            --notes "仅供测试。附件包含本次通过结构检查的四端包，下载后请核对 SHA256SUMS。Android 使用临时调试签名，macOS 未公证，Windows 未做代码签名。iOS 模拟器包仅在 https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID 提供。安装说明见 docs/build.md。" \
             "${files[@]}" SHA256SUMS

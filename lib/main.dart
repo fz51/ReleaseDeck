@@ -1,6 +1,7 @@
 import 'dart:async';
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
 import 'activity.dart';
@@ -8,6 +9,11 @@ import 'auth.dart';
 import 'deck.dart';
 import 'dialogs.dart';
 import 'service_form.dart';
+import 'preferences.dart';
+import 'settings.dart';
+import 'update_panel.dart';
+import 'updates.dart';
+import 'workbench.dart';
 import 'transport.dart';
 
 const ink = Color(0xff172641);
@@ -20,7 +26,8 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   try {
     final store = DeckStore(await SharedPreferences.getInstance());
-    runApp(ReleaseDeck(store: store, initial: store.load()));
+    runApp(
+        ReleaseDeck(store: store, initial: store.load(), checkOnLaunch: true));
   } catch (_) {
     // 加载失败时禁止以空配置覆盖已有项目与信任过的指纹。
     runApp(const MaterialApp(
@@ -29,45 +36,92 @@ Future<void> main() async {
   }
 }
 
-class ReleaseDeck extends StatelessWidget {
+class ReleaseDeck extends StatefulWidget {
   final DeckStore store;
   final Deck initial;
   final SshTransport transport;
+  final ReleaseUpdates? updates;
+  final bool checkOnLaunch;
   const ReleaseDeck(
       {super.key,
       required this.store,
       required this.initial,
+      this.checkOnLaunch = false,
+      this.updates,
       this.transport = const SshTransport()});
+  @override
+  State<ReleaseDeck> createState() => _ReleaseDeckState();
+}
+
+class _ReleaseDeckState extends State<ReleaseDeck> {
+  late Preferences preferences = widget.store.preferences();
+  ThemeData palette(Brightness brightness) {
+    final dark = brightness == Brightness.dark;
+    final colors = ColorScheme.fromSeed(
+            seedColor: indigo, brightness: brightness)
+        .copyWith(
+            primary: dark ? const Color(0xffb4c4ff) : const Color(0xff3356d4),
+            surface: dark ? const Color(0xff182234) : Colors.white,
+            onSurface: dark ? const Color(0xffedf2fc) : ink,
+            onSurfaceVariant:
+                dark ? const Color(0xffacbad1) : const Color(0xff576881),
+            outlineVariant:
+                dark ? const Color(0xff324058) : const Color(0xffdfe5ef));
+    final shape =
+        RoundedRectangleBorder(borderRadius: BorderRadius.circular(10));
+    return ThemeData(
+        useMaterial3: true,
+        colorScheme: colors,
+        brightness: brightness,
+        scaffoldBackgroundColor:
+            dark ? const Color(0xff0f1726) : const Color(0xfff3f6fb),
+        dialogBackgroundColor: colors.surface,
+        appBarTheme: AppBarTheme(
+            backgroundColor: colors.surface,
+            foregroundColor: colors.onSurface,
+            elevation: 0,
+            surfaceTintColor: Colors.transparent),
+        cardTheme: CardTheme(
+            elevation: 0,
+            color: colors.surface,
+            surfaceTintColor: Colors.transparent,
+            shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(16),
+                side: BorderSide(color: colors.outlineVariant))),
+        inputDecorationTheme: InputDecorationTheme(
+            border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
+            enabledBorder: OutlineInputBorder(
+                borderSide: BorderSide(color: colors.outlineVariant),
+                borderRadius: BorderRadius.circular(10))),
+        filledButtonTheme: FilledButtonThemeData(
+            style: FilledButton.styleFrom(
+                shape: shape, minimumSize: const Size(0, 44))),
+        outlinedButtonTheme: OutlinedButtonThemeData(
+            style: OutlinedButton.styleFrom(
+                foregroundColor: colors.onSurface,
+                side: BorderSide(color: colors.outlineVariant),
+                shape: shape,
+                minimumSize: const Size(0, 44))));
+  }
+
   @override
   Widget build(BuildContext context) => MaterialApp(
       title: 'ReleaseDeck',
       debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-          useMaterial3: true,
-          colorScheme:
-              ColorScheme.fromSeed(seedColor: indigo).copyWith(primary: indigo),
-          scaffoldBackgroundColor: const Color(0xfff4f6fb),
-          dialogBackgroundColor: Colors.white,
-          inputDecorationTheme: const InputDecorationTheme(
-              border: OutlineInputBorder(),
-              filled: true,
-              fillColor: Colors.white),
-          filledButtonTheme: FilledButtonThemeData(
-              style: FilledButton.styleFrom(
-                  minimumSize: const Size(0, 44),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(11)))),
-          outlinedButtonTheme: OutlinedButtonThemeData(
-              style: OutlinedButton.styleFrom(
-                  minimumSize: const Size(0, 44),
-                  shape: RoundedRectangleBorder(
-                      borderRadius: BorderRadius.circular(11))))),
-      home: Dashboard(this));
+      theme: palette(Brightness.light),
+      darkTheme: palette(Brightness.dark),
+      themeMode: preferences.theme,
+      home: Dashboard(widget,
+          preferences: preferences,
+          onSaved: (p) => setState(() => preferences = p)));
 }
 
 class Dashboard extends StatefulWidget {
   final ReleaseDeck app;
-  const Dashboard(this.app, {super.key});
+  final Preferences preferences;
+  final ValueChanged<Preferences> onSaved;
+  const Dashboard(this.app,
+      {super.key, required this.preferences, required this.onSaved});
   @override
   State<Dashboard> createState() => _DashboardState();
 }
@@ -95,11 +149,102 @@ class _DashboardState extends State<Dashboard> {
   final credentials = <String, Auth>{};
   final artifacts = <(String, String), Artifact>{};
   // 同名服务可跨环境复用制品，断线核对却必须精确到目标、登录端点和目录。
-  final unconfirmed = <(String, String, String), String>{};
+  late final UpdateController updates;
+  DateTime? checkedAt, probedAt;
   Timer? expiry;
+  bool inSettings = false;
+  bool get blocked => target != null && deck.receiptFor(target!) != null;
+
+  @override
+  void initState() {
+    super.initState();
+    final prefs = widget.preferences;
+    final index = deck.projects.indexWhere((p) => p.name == prefs.project);
+    if (index >= 0) {
+      pi = index;
+      final environment =
+          project!.stages.indexWhere((e) => e.name == prefs.stage);
+      if (environment >= 0) {
+        ei = environment;
+        final service =
+            stage!.services.indexWhere((s) => s.name == prefs.service);
+        if (service >= 0) si = service;
+      }
+    }
+    final last = widget.app.store.lastAttempt;
+    checkedAt = last.at;
+    updates = UpdateController(
+        currentTag: comparisonTag,
+        updates: widget.app.updates,
+        previousTag: checkedAt == null ? null : last.tag,
+        previousFailure: checkedAt != null && last.failed)
+      ..addListener(updateStatus);
+    if (prefs.recovered) {
+      WidgetsBinding.instance.addPostFrameCallback(
+          (_) => notify('偏好设置无法读取。已暂停自动检查与凭据缓存，请打开设置重新保存。'));
+    }
+    if (widget.app.checkOnLaunch && prefs.autoCheck) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted &&
+            (checkedAt == null ||
+                DateTime.now().difference(checkedAt!).inHours >= 24 ||
+                checkedAt!.isAfter(DateTime.now()))) {
+          unawaited(updates.check());
+        }
+      });
+    }
+  }
+
+  void updateStatus() {
+    if (!mounted) return;
+    final value = updates.checkedAt;
+    if (value != null && checkedAt != value) {
+      checkedAt = value;
+      unawaited(widget.app.store
+          .recordCheck(value,
+              tag: updates.latestTag, failed: updates.error != null)
+          .catchError((_) => notify('未能保存更新检查结果')));
+    }
+    if (!inSettings) setState(() {});
+  }
+
+  Future<void> settings() async {
+    if (busy || inSettings || ModalRoute.of(context)?.isCurrent != true) return;
+    inSettings = true;
+    final result = await Navigator.of(context).push<Preferences>(
+        MaterialPageRoute(
+            builder: (_) => SettingsPage(
+                initial: widget.preferences,
+                deck: deck,
+                store: widget.app.store,
+                updates: updates)));
+    inSettings = false;
+    if (!mounted) return;
+    setState(() {});
+    if (result == null) return;
+    if (result.sessionMinutes != widget.preferences.sessionMinutes) {
+      expiry?.cancel();
+      credentials.clear();
+    }
+    widget.onSaved(result);
+    notify('设置已保存');
+  }
+
+  Future<void> reviewReceipt() async {
+    if (!ready || busy || !blocked) return;
+    final t = target!;
+    if (!await confirm(
+        context,
+        '确认已人工核对',
+        '${t.caption}\n请求编号  ${deck.receiptFor(t)}\n\n仅在已独立核对远端记录、运行版本和该请求确未执行后，才解除本机保护。此操作不会重试发布或修改服务器。',
+        '已核实，解除保护')) return;
+    if (await save(deck.withReceipt(t, null))) select(pi, ei, si);
+  }
 
   @override
   void dispose() {
+    updates.removeListener(updateStatus);
+    updates.dispose();
     expiry?.cancel();
     credentials.clear();
     super.dispose();
@@ -123,6 +268,7 @@ class _DashboardState extends State<Dashboard> {
       failure = null;
       recovery = null;
       refreshed = null;
+      probedAt = null;
     });
   }
 
@@ -130,21 +276,41 @@ class _DashboardState extends State<Dashboard> {
     try {
       await widget.app.store.save(change);
       if (!mounted) return false;
-      // 保存成功后才丢弃已移除、改址或不再受信任的目标，其他环境仍可核对。
-      if (unconfirmed.isNotEmpty) {
-        final retained = change.targets
-            .where((t) =>
-                change.pins[t.service.pinKey] == deck.pins[t.service.pinKey])
-            .map((t) => t.destination)
-            .toSet();
-        unconfirmed.removeWhere((key, _) => !retained.contains(key));
-      }
       deck = change;
       return true;
     } catch (_) {
       notify('本机配置保存失败，尚未应用更改');
       return false;
     }
+  }
+
+  // 编辑目标、删除配置或移除共享指纹，可能使多个环境的核对编号失效。
+  Future<bool> saveConfig(Deck change) async {
+    final droppedTargets = change.targets.length < deck.targets.length;
+    final lost = <String>[];
+    if (deck.receipts.length > change.receipts.length) {
+      for (final t in deck.targets) {
+        final id = deck.receiptFor(t);
+        final pin = deck.pins[t.service.pinKey];
+        if (id != null &&
+            pin != null &&
+            !change.receipts.containsKey(t.receiptKey(pin))) {
+          lost.add('${t.caption}\n$id');
+        }
+      }
+    }
+    if (lost.isNotEmpty &&
+        !await confirm(
+            context,
+            '仍有请求待核对',
+            '继续会移除下列本机待核对记录。请先记下编号，并独立核实远端历史和运行版本。服务器上的状态不会改变。\n\n${lost.join("\n\n")}',
+            '已核实并移除记录')) return false;
+    if (!await save(change)) return false;
+    if (droppedTargets || lost.isNotEmpty) {
+      credentials.clear();
+      artifacts.clear();
+    }
+    return true;
   }
 
   Future<void> addProject() async {
@@ -158,7 +324,7 @@ class _DashboardState extends State<Dashboard> {
 
   Future<void> saveStages(List<Stage> changes, int e, [int s = 0]) async {
     final projects = [...deck.projects]..[pi] = project!.withStages(changes);
-    if (await save(deck.withProjects(projects))) select(pi, e, s);
+    if (await saveConfig(deck.withProjects(projects))) select(pi, e, s);
   }
 
   Future<void> addStage() async {
@@ -199,7 +365,7 @@ class _DashboardState extends State<Dashboard> {
           '移除已信任的指纹',
           '${s.address}\n${deck.pins[s.pinKey]}\n请先向管理员核实密钥变更。下次连接需重新验证。',
           '移除指纹')) return;
-      if (await save(deck.withPin(s.pinKey, null))) {
+      if (await saveConfig(deck.withPin(s.pinKey, null))) {
         clearSession(keepOtherRequests: true);
       }
       return;
@@ -211,10 +377,9 @@ class _DashboardState extends State<Dashboard> {
             : t!.service.name;
     if (!await confirm(
         context, '移除「$name」', '这将移除本机的配置及其下属项，服务器和发布记录保持不变。', '从本机移除')) return;
-    credentials.clear();
-    artifacts.clear();
     if (mode == 'project') {
-      if (await save(deck.withProjects([...deck.projects]..removeAt(pi)))) {
+      if (await saveConfig(
+          deck.withProjects([...deck.projects]..removeAt(pi)))) {
         select(0);
       }
     } else if (mode == 'stage') {
@@ -231,9 +396,9 @@ class _DashboardState extends State<Dashboard> {
     expiry?.cancel();
     credentials.clear();
     artifacts.clear();
-    if (!keepOtherRequests) unconfirmed.clear();
+    // 清除会话不删除待核对记录，除非用户在重新查询后手动确认。
     select(pi, ei, si);
-    notify(keepOtherRequests ? '已移除主机指纹并清除会话凭据' : '已清除会话凭据、临时制品引用和待核对编号');
+    notify(keepOtherRequests ? '已移除主机指纹并清除会话凭据' : '已清除凭据和临时制品引用，保留待核对请求');
   }
 
   /// 每次请求重新建连，只有同一 SSH 端点可暂时复用认证材料。
@@ -241,10 +406,10 @@ class _DashboardState extends State<Dashboard> {
     if (busy || target == null) return;
     final t = target!, s = t.service;
     final key = (t.project.name, s.name);
-    final destination = t.destination;
+    final outstanding = deck.receiptFor(t);
     final mutate = action == 'deploy' || action == 'rollback';
-    final lookup = mutate ? null : unconfirmed[destination];
-    if (mutate && !ready) return;
+    final lookup = mutate ? null : outstanding;
+    if (mutate && (!ready || outstanding != null)) return;
     final expected = current;
     final fallback = previous;
     final expectedRevision = mutate ? state!['revision'] as String : null;
@@ -291,7 +456,16 @@ class _DashboardState extends State<Dashboard> {
           password: auth.password,
           privateKey: auth.privateKey,
           request: request,
-          onDispatch: mutate ? () => dispatched = request['requestId'] : null,
+          onDispatch: mutate
+              ? () async {
+                  final String id = request['requestId'];
+                  // 提交前持久化，不把密码、私钥、制品路径或日志写入待核对记录。
+                  if (!await save(deck.withReceipt(t, id))) {
+                    throw const TransportFailure('无法保存待核对编号，操作未提交');
+                  }
+                  dispatched = id;
+                }
+              : null,
           localPath: file?.path,
           expectedSha256: file?.digest,
           verify: (fp) async {
@@ -313,12 +487,28 @@ class _DashboardState extends State<Dashboard> {
             }
           });
       if (!mounted) return;
-      credentials[s.endpoint] = auth;
-      expiry?.cancel();
-      expiry = Timer(const Duration(minutes: 10), () {
-        credentials.clear();
-        if (mounted) setState(() {});
-      });
+      final ttl = widget.preferences.sessionMinutes;
+      if (ttl > 0) {
+        credentials[s.endpoint] = auth;
+        expiry?.cancel();
+        expiry = Timer(Duration(minutes: ttl), () {
+          credentials.clear();
+          if (mounted) setState(() {});
+        });
+      }
+      final found = result['queriedChange'];
+      final reconciled = lookup != null &&
+          result['ok'] == true &&
+          found is Json &&
+          found['requestId'] == lookup &&
+          found['ok'] is bool &&
+          (found['action'] == 'deploy' || found['action'] == 'rollback');
+      // 仅清除已取得确定结果的操作。远端 pending 仍需人工核实。
+      if ((mutate && dispatched != null && result['pending'] != true) ||
+          reconciled) {
+        await save(deck.withReceipt(t, null));
+        if (!mounted) return;
+      }
       if (file != null &&
           result['ok'] == true &&
           result['sha256'] is String &&
@@ -327,23 +517,28 @@ class _DashboardState extends State<Dashboard> {
             file.path, file.name, version, t.stage.name, result['sha256']);
       }
       setState(() {
-        state = result;
+        // 日志不表示做过实时探测。只有同一修订才能继续展示上次探测时间。
+        if (action == 'logs' &&
+            result['ok'] == true &&
+            state?['runtime'] != null &&
+            state?['revision'] == result['revision']) {
+          state = {...result, 'runtime': state!['runtime']};
+        } else {
+          state = result;
+          probedAt = action == 'status' && result['runtime'] != null
+              ? DateTime.now()
+              : null;
+        }
         refreshed = DateTime.now();
         failure = result['ok'] == true ? null : result['error'] ?? '远端未确认操作结果';
         if (ready && lookup != null) {
-          final found = result['queriedChange'];
-          if (found is Json &&
-              found['requestId'] == lookup &&
-              found['ok'] is bool) {
+          if (reconciled) {
             final verb = found['action'] == 'rollback' ? '回退' : '发布';
             final outcome = found['ok'] ? '成功' : '失败';
             recovery = '断线前的$verb ${found["version"]} $outcome。当前版本以本次查询为准。';
-            unconfirmed.remove(destination);
           } else {
-            recovery = '尚未查到断线前的请求，请核对发布历史或稍后刷新。\n请求编号  $lookup';
+            recovery = '尚未查到断线前的请求，请核对发布历史或稍后刷新。';
           }
-        } else if (mutate && dispatched != null && result['ok'] == true) {
-          unconfirmed.remove(destination);
         }
       });
       if (mutate && result['ok'] == true) {
@@ -361,8 +556,7 @@ class _DashboardState extends State<Dashboard> {
         state = null;
         refreshed = null;
         if (dispatched != null) {
-          unconfirmed[destination] = dispatched!;
-          recovery = '重新查询将核对本次操作。\n请求编号  $dispatched';
+          recovery = '重新查询将核对本次操作。';
         }
         failure = keyChanged
             ? '服务器指纹已改变，连接已拒绝。请通过可信渠道核实主机身份。'
@@ -378,340 +572,573 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
-  Widget sidebar(bool drawer) => ColoredBox(
-      color: ink,
-      child: SafeArea(
-          child: Padding(
-              padding: const EdgeInsets.fromLTRB(14, 26, 14, 18),
-              child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.stretch,
-                  children: [
-                    const Row(children: [
-                      SizedBox(width: 8),
-                      Icon(Icons.layers_rounded,
-                          color: Color(0xff5ae2c1), size: 32),
-                      SizedBox(width: 9),
+  Widget sidebar(bool drawer) {
+    final compact = MediaQuery.sizeOf(context).height < 600;
+    return ColoredBox(
+        color: const Color(0xff111e34),
+        child: SafeArea(
+            child: Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 14),
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      SizedBox(height: compact ? 14 : 26),
+                      Row(children: [
+                        const SizedBox(width: 6),
+                        Container(
+                            width: 35,
+                            height: 35,
+                            decoration: BoxDecoration(
+                                color: const Color(0xff5ce0c2),
+                                borderRadius: BorderRadius.circular(10)),
+                            child: const Icon(Icons.layers_rounded,
+                                size: 24, color: Color(0xff102944))),
+                        const SizedBox(width: 11),
+                        const Expanded(
+                            child: FittedBox(
+                                fit: BoxFit.scaleDown,
+                                alignment: Alignment.centerLeft,
+                                child: Text('ReleaseDeck',
+                                    style: TextStyle(
+                                        fontSize: 21,
+                                        fontWeight: FontWeight.w800,
+                                        color: Colors.white)))),
+                      ]),
+                      SizedBox(height: compact ? 10 : 30),
+                      Row(children: [
+                        const SizedBox(width: 9),
+                        const Expanded(
+                            child: Text('项目工作区',
+                                style: TextStyle(
+                                    color: Color(0xffadbed8), fontSize: 13))),
+                        IconButton(
+                            tooltip: '新建项目',
+                            onPressed: busy
+                                ? null
+                                : () {
+                                    if (drawer) {
+                                      Navigator.pop(context);
+                                    }
+                                    addProject();
+                                  },
+                            icon: const Icon(Icons.add_rounded,
+                                color: Colors.white, size: 20)),
+                      ]),
                       Expanded(
-                          child: FittedBox(
-                              fit: BoxFit.scaleDown,
-                              alignment: Alignment.centerLeft,
-                              child: Text('ReleaseDeck',
-                                  style: TextStyle(
-                                      color: Colors.white,
-                                      fontWeight: FontWeight.w800,
-                                      fontSize: 21))))
-                    ]),
-                    const SizedBox(height: 26),
-                    Row(children: [
-                      const SizedBox(width: 10),
-                      const Expanded(
-                          child: Text('我的项目',
-                              style: TextStyle(color: Colors.white70))),
-                      IconButton(
-                          tooltip: '新建项目',
-                          onPressed: busy
+                          child: ListView.builder(
+                              itemCount: deck.projects.length,
+                              itemBuilder: (ctx, i) {
+                                final p = deck.projects[i];
+                                final active = i == pi;
+                                final waiting = p.stages.any((e) => e.services
+                                    .any((s) =>
+                                        deck.receiptFor(Target(p, e, s)) !=
+                                        null));
+                                return Padding(
+                                    padding:
+                                        const EdgeInsets.symmetric(vertical: 3),
+                                    child: Material(
+                                        color: active
+                                            ? const Color(0xff263e61)
+                                            : Colors.transparent,
+                                        borderRadius: BorderRadius.circular(10),
+                                        child: ListTile(
+                                            enabled: !busy,
+                                            selected: active,
+                                            contentPadding:
+                                                const EdgeInsets.symmetric(
+                                                    horizontal: 12),
+                                            leading: Icon(
+                                                active
+                                                    ? Icons.folder_open_rounded
+                                                    : Icons.folder_outlined,
+                                                size: 21,
+                                                color: active
+                                                    ? const Color(0xff67e3c3)
+                                                    : Colors.white60),
+                                            minLeadingWidth: 20,
+                                            horizontalTitleGap: 10,
+                                            title: Text(p.name,
+                                                overflow: TextOverflow.ellipsis,
+                                                style: TextStyle(
+                                                    color: Colors.white,
+                                                    fontSize: 14,
+                                                    fontWeight: active
+                                                        ? FontWeight.w700
+                                                        : FontWeight.w400)),
+                                            trailing: waiting
+                                                ? const Tooltip(
+                                                    message: '有待核对请求',
+                                                    child: Icon(
+                                                        Icons.pending_actions,
+                                                        color:
+                                                            Color(0xffffc27a),
+                                                        size: 18))
+                                                : null,
+                                            onTap: () {
+                                              if (drawer) {
+                                                Navigator.pop(context);
+                                              }
+                                              select(i);
+                                            })));
+                              })),
+                      const Divider(color: Color(0xff2b3c54)),
+                      if (credentials.isNotEmpty || artifacts.isNotEmpty)
+                        TextButton.icon(
+                            style: TextButton.styleFrom(
+                                foregroundColor: Colors.white,
+                                alignment: Alignment.centerLeft),
+                            onPressed: busy ? null : clearSession,
+                            icon: const Icon(Icons.lock_outline, size: 19),
+                            label: const Text('清除会话')),
+                      ListTile(
+                          contentPadding:
+                              const EdgeInsets.symmetric(horizontal: 10),
+                          minLeadingWidth: 18,
+                          leading: const Icon(Icons.settings_outlined,
+                              color: Colors.white70, size: 21),
+                          title: const Text('设置与更新',
+                              style:
+                                  TextStyle(color: Colors.white, fontSize: 14)),
+                          trailing: updates.available
+                              ? const Icon(Icons.fiber_new,
+                                  color: Color(0xff65e4c3))
+                              : null,
+                          onTap: busy
                               ? null
                               : () {
-                                  if (drawer) Navigator.pop(context);
-                                  addProject();
-                                },
-                          icon: const Icon(Icons.add, color: Colors.white))
-                    ]),
-                    Expanded(
-                        child: ListView.builder(
-                            itemCount: deck.projects.length,
-                            itemBuilder: (ctx, i) => Padding(
-                                padding: const EdgeInsets.only(bottom: 5),
-                                child: Material(
-                                    color: i == pi
-                                        ? const Color(0xff334a70)
-                                        : Colors.transparent,
-                                    borderRadius: BorderRadius.circular(10),
-                                    child: ListTile(
-                                        enabled: !busy,
-                                        leading: Icon(Icons.folder_outlined,
-                                            color: i == pi
-                                                ? const Color(0xff70e4c3)
-                                                : Colors.white60),
-                                        title: Text(deck.projects[i].name,
-                                            overflow: TextOverflow.ellipsis,
-                                            style: const TextStyle(
-                                                color: Colors.white)),
-                                        onTap: () {
-                                          if (drawer) Navigator.pop(context);
-                                          select(i);
-                                        }))))),
-                    if (credentials.isNotEmpty ||
-                        artifacts.isNotEmpty ||
-                        unconfirmed.isNotEmpty)
-                      TextButton.icon(
-                          style: TextButton.styleFrom(
-                              foregroundColor: Colors.white),
-                          onPressed: busy ? null : clearSession,
-                          icon: const Icon(Icons.lock_outline),
-                          label: const Text('清除会话')),
-                    const Padding(
-                        padding: EdgeInsets.all(10),
-                        child: Text('本机工作区   ·   0.1 预览',
-                            style: TextStyle(
-                                color: Colors.white60, fontSize: 12))),
-                  ]))));
-
-  Widget panel(Widget child) => Container(
-      decoration: BoxDecoration(
-          color: Colors.white,
-          borderRadius: BorderRadius.circular(16),
-          border: Border.all(color: const Color(0xffe1e6f1))),
-      padding: const EdgeInsets.all(20),
-      child: child);
-
-  Widget empty() {
-    final initial = project == null;
-    final templates = initial
-        ? <Stage>[]
-        : project!.stages.where((e) => e.services.isNotEmpty).toList();
-    return panel(Column(children: [
-      const SizedBox(height: 26),
-      DecoratedBox(
-          decoration: BoxDecoration(
-              color: const Color(0xffebefff),
-              borderRadius: BorderRadius.circular(20)),
-          child: Padding(
-              padding: const EdgeInsets.all(18),
-              child: Icon(initial ? Icons.layers_rounded : Icons.dns_outlined,
-                  color: indigo, size: 42))),
-      const SizedBox(height: 22),
-      Text(initial ? '创建第一个发布项目' : '为${stage!.name}环境添加服务',
-          textAlign: TextAlign.center,
-          style: const TextStyle(
-              fontSize: 22, fontWeight: FontWeight.bold, color: ink)),
-      const SizedBox(height: 10),
-      Text(
-          initial
-              ? '按环境管理版本，在电脑和手机上发布、查日志和回退。'
-              : '指定 Linux 服务器和独立部署目录。首次连接时验证主机指纹。',
-          textAlign: TextAlign.center,
-          style: const TextStyle(color: muted, height: 1.6)),
-      const SizedBox(height: 24),
-      FilledButton.icon(
-          onPressed: initial ? addProject : () => service(),
-          icon: const Icon(Icons.add),
-          label: Text(initial ? '新建项目' : '添加服务')),
-      if (templates.isNotEmpty)
-        PopupMenuButton<Service>(
-            onSelected: (v) => service(template: v),
-            itemBuilder: (_) => [
-                  for (final e in templates)
-                    for (final s in e.services)
-                      PopupMenuItem(
-                          value: s, child: Text('${e.name} / ${s.name}'))
-                ],
-            child: const Padding(
-                padding: EdgeInsets.all(16),
-                child: Text('参考其他环境的服务', style: TextStyle(color: indigo)))),
-      const SizedBox(height: 28),
-    ]));
+                                  if (drawer) {
+                                    Navigator.pop(context);
+                                  }
+                                  settings();
+                                }),
+                      const Padding(
+                          padding: EdgeInsets.fromLTRB(10, 0, 4, 16),
+                          child: Text(buildLabel,
+                              style: TextStyle(
+                                  fontSize: 12, color: Color(0xffa6b9d3)))),
+                    ]))));
   }
 
-  Widget heading() => Row(children: [
-        Expanded(
-            child: Text(project?.name ?? '项目发布',
-                style: const TextStyle(
-                    color: ink, fontSize: 26, fontWeight: FontWeight.bold),
-                overflow: TextOverflow.ellipsis)),
-        if (project != null)
-          PopupMenuButton<String>(
-              enabled: !busy,
-              tooltip: '管理配置',
-              onSelected: manage,
-              itemBuilder: (_) => [
-                    if (target != null) ...[
-                      const PopupMenuItem(value: 'new', child: Text('添加服务')),
-                      const PopupMenuItem(value: 'edit', child: Text('编辑服务')),
-                      if (deck.pins.containsKey(target!.service.pinKey))
-                        const PopupMenuItem(
-                            value: 'forget', child: Text('移除主机指纹')),
-                      const PopupMenuItem(
-                          value: 'service', child: Text('移除当前服务')),
-                    ],
-                    if (project!.stages.length > 1)
-                      const PopupMenuItem(
-                          value: 'stage', child: Text('移除当前环境')),
-                    const PopupMenuItem(value: 'project', child: Text('移除当前项目'))
-                  ])
-      ]);
-
-  Widget environments() => Wrap(
-          spacing: 8,
-          runSpacing: 6,
-          crossAxisAlignment: WrapCrossAlignment.center,
-          children: [
-            for (final (i, e) in project!.stages.indexed)
-              ChoiceChip(
-                  showCheckmark: false,
-                  selected: i == ei,
-                  selectedColor: e.protected
-                      ? const Color(0xffffe8d2)
-                      : const Color(0xffe1e7ff),
-                  avatar: e.protected
-                      ? const Icon(Icons.shield_outlined,
-                          size: 16, color: amber)
-                      : null,
-                  label: Text(e.name, overflow: TextOverflow.ellipsis),
-                  labelStyle: TextStyle(
-                      color: e.protected ? amber : ink,
-                      fontWeight:
-                          i == ei ? FontWeight.bold : FontWeight.normal),
-                  onSelected: busy ? null : (_) => select(pi, i)),
-            IconButton(
-                tooltip: '新建环境',
-                onPressed: busy ? null : addStage,
-                icon: const Icon(Icons.add_circle_outline, color: indigo))
+  Widget configMenu() => PopupMenuButton<String>(
+      enabled: !busy,
+      tooltip: '管理配置',
+      onSelected: manage,
+      itemBuilder: (_) => [
+            if (target != null) ...[
+              const PopupMenuItem(value: 'new', child: Text('添加服务')),
+              const PopupMenuItem(value: 'edit', child: Text('编辑服务')),
+              if (deck.pins.containsKey(target!.service.pinKey))
+                const PopupMenuItem(value: 'forget', child: Text('移除主机指纹')),
+              const PopupMenuItem(value: 'service', child: Text('移除当前服务')),
+            ],
+            if (project!.stages.length > 1)
+              const PopupMenuItem(value: 'stage', child: Text('移除当前环境')),
+            const PopupMenuItem(value: 'project', child: Text('移除当前项目'))
           ]);
 
-  Widget overview() {
+  Widget heading(bool wide) {
+    final colors = Theme.of(context).colorScheme;
+    final projectName = project?.name ?? '发布工作台';
+    return Material(
+        color: colors.surface,
+        child: SafeArea(
+            bottom: false,
+            child: Container(
+                height: wide ? 72 : 58,
+                padding: EdgeInsets.symmetric(horizontal: wide ? 30 : 4),
+                decoration: BoxDecoration(
+                    border: Border(
+                        bottom: BorderSide(color: colors.outlineVariant))),
+                child: Row(children: [
+                  if (!wide)
+                    Builder(
+                        builder: (ctx) => IconButton(
+                            tooltip: '项目列表',
+                            onPressed: busy
+                                ? null
+                                : () => Scaffold.of(ctx).openDrawer(),
+                            icon: const Icon(Icons.menu))),
+                  if (wide) ...[
+                    Icon(Icons.space_dashboard_outlined,
+                        size: 20, color: colors.primary),
+                    const SizedBox(width: 10),
+                    Text('发布工作台',
+                        style: TextStyle(
+                            color: colors.onSurfaceVariant,
+                            fontWeight: FontWeight.w500)),
+                    if (project != null)
+                      const Padding(
+                          padding: EdgeInsets.symmetric(horizontal: 8),
+                          child: Icon(Icons.chevron_right, size: 18)),
+                  ],
+                  Expanded(
+                      child: Tooltip(
+                          message: target?.caption ?? projectName,
+                          child: Text(
+                              !wide || project != null
+                                  ? ((project?.stages.length ?? 0) > 5 ||
+                                          MediaQuery.sizeOf(context).height <
+                                              610
+                                      ? target?.caption ?? projectName
+                                      : projectName)
+                                  : '',
+                              maxLines: 1,
+                              overflow: TextOverflow.ellipsis,
+                              style: TextStyle(
+                                  fontSize: wide ? 20 : 17,
+                                  fontWeight: FontWeight.w700)))),
+                  if (updates.available && wide)
+                    TextButton.icon(
+                        onPressed: busy ? null : settings,
+                        icon: const Icon(Icons.system_update_alt, size: 18),
+                        label: const Text('有新版本')),
+                  if (deck.receipts.isNotEmpty)
+                    PopupMenuButton<Target>(
+                        tooltip: '待核对请求',
+                        enabled: !busy,
+                        onSelected: (t) => select(
+                            deck.projects.indexOf(t.project),
+                            t.project.stages.indexOf(t.stage),
+                            t.stage.services.indexOf(t.service)),
+                        itemBuilder: (_) => [
+                              for (final t in deck.targets)
+                                if (deck.receiptFor(t) != null)
+                                  PopupMenuItem(
+                                      value: t, child: Text(t.caption))
+                            ],
+                        child: Padding(
+                            padding: const EdgeInsets.all(8),
+                            child: Row(children: [
+                              Icon(Icons.pending_actions,
+                                  size: 18, color: colors.error),
+                              Text(
+                                  wide
+                                      ? ' 待核对  ${deck.receipts.length}'
+                                      : ' ${deck.receipts.length}',
+                                  style: TextStyle(color: colors.error)),
+                            ]))),
+                  if (wide && target != null) ...[
+                    const SizedBox(width: 16),
+                    Icon(
+                        credentials.containsKey(target!.service.endpoint)
+                            ? Icons.lock_open_outlined
+                            : Icons.lock_outline,
+                        size: 16,
+                        color: colors.onSurfaceVariant),
+                    const SizedBox(width: 6),
+                    Text(
+                        credentials.containsKey(target!.service.endpoint)
+                            ? '会话已验证'
+                            : '未缓存凭据',
+                        style: TextStyle(
+                            fontSize: 12, color: colors.onSurfaceVariant)),
+                    const SizedBox(width: 12)
+                  ],
+                  IconButton(
+                      tooltip: '设置',
+                      onPressed: busy ? null : settings,
+                      icon: Badge(
+                          isLabelVisible: !wide && updates.available,
+                          child:
+                              const Icon(Icons.settings_outlined, size: 21))),
+                  if (project != null) configMenu(),
+                ]))));
+  }
+
+  Widget environments() {
+    final phone = MediaQuery.sizeOf(context).width < 460;
+    final colors = Theme.of(context).colorScheme;
+    return Wrap(
+        spacing: phone ? 4 : 8,
+        runSpacing: 2,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          for (final (i, e) in project!.stages.indexed)
+            ChoiceChip(
+                labelPadding:
+                    phone ? const EdgeInsets.symmetric(horizontal: 4) : null,
+                visualDensity:
+                    phone ? VisualDensity.compact : VisualDensity.standard,
+                showCheckmark: false,
+                selected: i == ei,
+                selectedColor:
+                    e.protected ? colors.tertiaryContainer : colors.primary,
+                backgroundColor: colors.surface,
+                side: BorderSide(
+                    color:
+                        i == ei ? Colors.transparent : colors.outlineVariant),
+                shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(9)),
+                avatar: e.protected
+                    ? Icon(Icons.shield_outlined,
+                        size: 15,
+                        color: i == ei
+                            ? colors.onTertiaryContainer
+                            : colors.onSurfaceVariant)
+                    : null,
+                label: Text(e.name, overflow: TextOverflow.ellipsis),
+                labelStyle: TextStyle(
+                    color: i != ei
+                        ? colors.onSurface
+                        : i == ei && e.protected
+                            ? colors.onTertiaryContainer
+                            : colors.onPrimary,
+                    fontWeight: i == ei ? FontWeight.w700 : FontWeight.w500),
+                onSelected: busy ? null : (_) => select(pi, i)),
+          IconButton(
+              tooltip: '新建环境',
+              onPressed: busy ? null : addStage,
+              icon: Icon(Icons.add_circle_outline,
+                  size: 20, color: colors.primary)),
+        ]);
+  }
+
+  Widget serviceSelector() {
     final s = target!.service;
-    final at = refreshed == null
-        ? ''
-        : TimeOfDay.fromDateTime(refreshed!).format(context);
-    return panel(
-        Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
-      Row(children: [
-        Expanded(
-            child: DropdownButtonHideUnderline(
-                child: DropdownButton<int>(
-                    isExpanded: true,
-                    value: si,
-                    style: const TextStyle(
-                        color: ink, fontSize: 19, fontWeight: FontWeight.bold),
-                    items: [
-                      for (final (i, v) in stage!.services.indexed)
-                        DropdownMenuItem(
-                            value: i,
-                            child:
-                                Text(v.name, overflow: TextOverflow.ellipsis))
-                    ],
-                    onChanged: busy ? null : (v) => select(pi, ei, v!)))),
-        IconButton(
-            tooltip: '编辑服务',
-            onPressed: busy ? null : () => service(edit: s),
-            icon: const Icon(Icons.tune, color: muted)),
-        IconButton(
-            tooltip: '添加服务',
-            onPressed: busy ? null : () => service(),
-            icon: const Icon(Icons.add, color: muted))
-      ]),
-      SelectableText('${s.endpoint}  ·  ${s.root}',
-          style: const TextStyle(color: muted)),
-      const Divider(height: 32),
-      Wrap(spacing: 32, runSpacing: 14, children: [
-        for (final (label, v) in [('当前版本', current), ('可回退版本', previous)])
-          Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
-            Text(label, style: const TextStyle(color: muted, fontSize: 13)),
-            SelectableText(v.isEmpty ? (ready ? '暂无' : '待核实') : v,
-                style: TextStyle(
-                    color: v.isNotEmpty && ready ? teal : ink,
-                    fontWeight: FontWeight.w700,
-                    fontSize: 21)),
-          ]),
-      ]),
-      const SizedBox(height: 16),
-      Text(
-          [
-            if (stage!.protected) '受保护环境',
-            s.healthUrl.isNotEmpty
-                ? 'HTTP 健康检查'
-                : s.unit.isNotEmpty
-                    ? 'systemd 状态检查'
-                    : '仅校验文件',
-            if (at.isNotEmpty) '上次查询 $at'
-          ].join('   ·   '),
-          style:
-              TextStyle(color: stage!.protected ? amber : muted, fontSize: 13)),
-      if (failure != null)
-        Padding(
-            padding: const EdgeInsets.only(top: 14),
-            child: SelectableText(failure!,
-                style: const TextStyle(color: Color(0xffb32932)))),
-      if (state?['pendingRequestId'] != null)
-        SelectableText('待核实请求  ${state!["pendingRequestId"]}',
-            style: const TextStyle(color: amber)),
-      if (recovery != null)
-        Padding(
-            padding: const EdgeInsets.only(top: 12),
-            child:
-                SelectableText(recovery!, style: const TextStyle(color: ink))),
-      const SizedBox(height: 20),
-      if (busy) ...[
-        Text(operation!),
-        const SizedBox(height: 10),
-        if (ModalRoute.of(context)?.isCurrent == true)
-          LinearProgressIndicator(value: progress)
-      ] else
-        Wrap(spacing: 10, runSpacing: 10, children: [
-          FilledButton.icon(
-              onPressed: () => run(ready ? 'deploy' : 'status'),
-              icon: Icon(ready ? Icons.arrow_upward : Icons.sync, size: 19),
-              label: Text(ready
-                  ? '发布新版本'
-                  : failure == null
-                      ? '连接并查看'
-                      : '重新查询')),
-          if (ready) ...[
+    final colors = Theme.of(context).colorScheme;
+    return Row(children: [
+      Icon(Icons.dns_outlined, color: colors.primary, size: 22),
+      const SizedBox(width: 10),
+      Expanded(
+          child: DropdownButtonHideUnderline(
+              child: DropdownButton<int>(
+                  isExpanded: true,
+                  value: si,
+                  style: Theme.of(context).textTheme.titleLarge?.copyWith(
+                      fontWeight: FontWeight.w700, color: colors.onSurface),
+                  items: [
+                    for (final (i, v) in stage!.services.indexed)
+                      DropdownMenuItem(
+                          value: i,
+                          child: Text(v.name, overflow: TextOverflow.ellipsis))
+                  ],
+                  onChanged: busy ? null : (v) => select(pi, ei, v!)))),
+      IconButton(
+          tooltip: '编辑服务',
+          onPressed: busy ? null : () => service(edit: s),
+          icon: const Icon(Icons.tune, size: 20)),
+      IconButton(
+          tooltip: '添加服务',
+          onPressed: busy ? null : () => service(),
+          icon: const Icon(Icons.add, size: 21)),
+    ]);
+  }
+
+  Widget empty() {
+    final colors = Theme.of(context).colorScheme;
+    if (project == null) {
+      return GettingStarted(onCreate: addProject, onSettings: settings);
+    }
+    final templates =
+        project!.stages.where((e) => e.services.isNotEmpty).toList();
+    return Card(
+        margin: EdgeInsets.zero,
+        child: Padding(
+            padding: const EdgeInsets.all(22),
+            child: Column(children: [
+              const SizedBox(height: 26),
+              DecoratedBox(
+                  decoration: BoxDecoration(
+                      color: colors.primaryContainer,
+                      borderRadius: BorderRadius.circular(20)),
+                  child: Padding(
+                      padding: const EdgeInsets.all(18),
+                      child: Icon(Icons.dns_outlined,
+                          color: colors.onPrimaryContainer, size: 42))),
+              const SizedBox(height: 22),
+              Text('为${stage!.name}环境添加服务',
+                  textAlign: TextAlign.center,
+                  style: TextStyle(
+                      fontSize: 22,
+                      fontWeight: FontWeight.bold,
+                      color: colors.onSurface)),
+              const SizedBox(height: 10),
+              Text('指定 Linux 服务器和独立部署目录。首次连接时验证主机指纹。',
+                  textAlign: TextAlign.center,
+                  style:
+                      TextStyle(color: colors.onSurfaceVariant, height: 1.6)),
+              const SizedBox(height: 24),
+              FilledButton.icon(
+                  onPressed: () => service(),
+                  icon: const Icon(Icons.add),
+                  label: const Text('添加服务')),
+              if (templates.isNotEmpty)
+                PopupMenuButton<Service>(
+                    onSelected: (v) => service(template: v),
+                    itemBuilder: (_) => [
+                          for (final e in templates)
+                            for (final s in e.services)
+                              PopupMenuItem(
+                                  value: s,
+                                  child: Text('${e.name} / ${s.name}'))
+                        ],
+                    child: Padding(
+                        padding: const EdgeInsets.all(16),
+                        child: Text('参考其他环境的服务',
+                            style: TextStyle(color: colors.primary)))),
+              const SizedBox(height: 28),
+            ])));
+  }
+
+  Widget overview() {
+    final t = target!;
+    final pin = t.service.pinKey;
+    final id = deck.receiptFor(t);
+    final waiting = state?['pendingRequestId'] ?? id;
+    final protected = t.stage.protected;
+    final colors = Theme.of(context).colorScheme;
+    final canChange = ready && !blocked;
+    final canQuery = ready || failure != null;
+    final actions = Wrap(
+        spacing: 10,
+        runSpacing: 8,
+        crossAxisAlignment: WrapCrossAlignment.center,
+        children: [
+          if (canChange) ...[
+            FilledButton.icon(
+                onPressed: () => run('deploy'),
+                style: protected
+                    ? FilledButton.styleFrom(
+                        backgroundColor: colors.error,
+                        foregroundColor: colors.onError)
+                    : null,
+                icon: Icon(
+                    protected ? Icons.shield_outlined : Icons.upload_rounded,
+                    size: 18),
+                label: const Text('发布新版本')),
             OutlinedButton.icon(
                 onPressed: previous.isEmpty ? null : () => run('rollback'),
-                icon: const Icon(Icons.restore, size: 19),
+                icon: const Icon(Icons.restore_rounded, size: 18),
                 label: const Text('回退')),
+          ] else
+            FilledButton.icon(
+                onPressed: () => run('status'),
+                icon: const Icon(Icons.sync_rounded, size: 19),
+                label: Text(canQuery ? '重新查询' : '连接并查看')),
+          if (ready)
             IconButton(
                 tooltip: '刷新状态',
                 onPressed: () => run('status'),
-                icon: const Icon(Icons.sync, color: indigo))
-          ],
-        ])
-    ]));
+                icon: const Icon(Icons.refresh_rounded)),
+          if (ready && blocked)
+            TextButton(onPressed: reviewReceipt, child: const Text('人工核对')),
+        ]);
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      WorkbenchSummary(
+          target: t,
+          status: state,
+          refreshed: refreshed,
+          probed: probedAt,
+          trusted: deck.pins.containsKey(pin),
+          waiting: waiting,
+          failed: failure,
+          notice: recovery,
+          operation: operation,
+          progress: progress,
+          actions: actions),
+      const SizedBox(height: 16),
+      Activity(
+          key: ValueKey(t.destination),
+          status: state,
+          service: t.service,
+          onLogs: busy ? null : () => run('logs'))
+    ]);
   }
 
   @override
   Widget build(BuildContext context) {
-    final wide = MediaQuery.sizeOf(context).width >= 840;
-    return Scaffold(
-        appBar: wide
-            ? null
-            : AppBar(
-                title: const Text('ReleaseDeck',
-                    style: TextStyle(fontWeight: FontWeight.bold)),
-                backgroundColor: ink,
-                foregroundColor: Colors.white),
-        drawer: wide || busy ? null : Drawer(child: sidebar(true)),
-        body: Row(children: [
-          if (wide) SizedBox(width: 235, child: sidebar(false)),
-          Expanded(
-              child: SafeArea(
-                  child: Align(
-                      alignment: Alignment.topCenter,
-                      child: ConstrainedBox(
-                          constraints: const BoxConstraints(maxWidth: 1120),
-                          child: ListView(
-                              padding: EdgeInsets.all(wide ? 32 : 16),
-                              children: [
-                                heading(),
-                                const SizedBox(height: 16),
-                                if (project != null) ...[
-                                  environments(),
-                                  const SizedBox(height: 18)
-                                ],
-                                if (target == null)
-                                  empty()
-                                else ...[
-                                  overview(),
-                                  const SizedBox(height: 18),
-                                  Activity(
-                                      key: ValueKey(target!.identity),
-                                      status: state,
-                                      service: target!.service,
-                                      onLogs: busy ? null : () => run('logs')),
-                                ],
-                              ])))))
-        ]));
+    final wide = MediaQuery.sizeOf(context).width >= 930;
+    final compact = MediaQuery.sizeOf(context).width < 700;
+    return CallbackShortcuts(
+        bindings: {
+          const SingleActivator(LogicalKeyboardKey.comma, control: true):
+              settings,
+          const SingleActivator(LogicalKeyboardKey.comma, meta: true): settings,
+          const SingleActivator(LogicalKeyboardKey.f5): () {
+            if (!busy &&
+                target != null &&
+                ModalRoute.of(context)?.isCurrent == true) run('status');
+          }
+        },
+        child: Focus(
+            autofocus: true,
+            child: Scaffold(
+                drawer: wide || busy ? null : Drawer(child: sidebar(true)),
+                body: Row(children: [
+                  if (wide) SizedBox(width: 228, child: sidebar(false)),
+                  Expanded(
+                      child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.stretch,
+                          children: [
+                        heading(wide),
+                        Expanded(
+                            child: SafeArea(
+                                top: false,
+                                child: LayoutBuilder(builder: (context, slot) {
+                                  final padding = EdgeInsets.symmetric(
+                                      horizontal: compact ? 14 : 30);
+                                  final tools = Padding(
+                                      padding: padding.copyWith(
+                                          top: compact ? 6 : 16,
+                                          bottom: compact ? 4 : 14),
+                                      child: LayoutBuilder(builder: (ctx, box) {
+                                        if (project == null) {
+                                          return const SizedBox.shrink();
+                                        }
+                                        if (target == null) {
+                                          return environments();
+                                        }
+                                        if (box.maxWidth < 790 ||
+                                            project!.stages.length > 5) {
+                                          return Column(
+                                              mainAxisSize: MainAxisSize.min,
+                                              crossAxisAlignment:
+                                                  CrossAxisAlignment.stretch,
+                                              children: [
+                                                environments(),
+                                                serviceSelector()
+                                              ]);
+                                        }
+                                        return Row(children: [
+                                          Expanded(
+                                              flex: 6, child: environments()),
+                                          const SizedBox(width: 22),
+                                          Expanded(
+                                              flex: 4, child: serviceSelector())
+                                        ]);
+                                      }));
+                                  final sticky = slot.maxHeight >= 525 &&
+                                      (project?.stages.length ?? 0) <= 5 &&
+                                      MediaQuery.textScalerOf(context)
+                                              .scale(16) <=
+                                          19;
+                                  return Align(
+                                      alignment: Alignment.topCenter,
+                                      child: ConstrainedBox(
+                                          constraints: const BoxConstraints(
+                                              maxWidth: 1320),
+                                          child: Column(children: [
+                                            if (sticky) tools,
+                                            Expanded(
+                                                child: ListView(
+                                                    key: ValueKey((pi, ei, si)),
+                                                    padding: EdgeInsets.zero,
+                                                    children: [
+                                                  if (!sticky) tools,
+                                                  Padding(
+                                                      padding: padding.copyWith(
+                                                          bottom: 32,
+                                                          top: project == null
+                                                              ? 20
+                                                              : 0),
+                                                      child: target == null
+                                                          ? empty()
+                                                          : overview())
+                                                ])),
+                                          ])));
+                                })))
+                      ]))
+                ]))));
   }
 }

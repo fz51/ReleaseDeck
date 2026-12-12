@@ -1,7 +1,8 @@
-"""仅供 transport_test.dart 的本机回环测试使用，依赖可选的 asyncssh 和 bcrypt。"""
+"""仅供传输层和工作台的本机回环测试使用，依赖可选的 asyncssh 和 bcrypt。"""
 
 import asyncio
 import base64
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -38,6 +39,22 @@ class TestServer(asyncssh.SSHServer):
         return username == "release" and key == USER_KEY.convert_to_public()
 
 
+def allowed_target(request):
+    # 只允许当前测试预先分配的目标、回环端口和临时日志，不开放任意 URL 或文件。
+    if request.get("unit"):
+        return False
+    if len(sys.argv) == 2:
+        return (request.get("root") == "~/服务 'demo'" and request.get("target") == "订单/测试/api"
+                and not request.get("healthUrl") and not request.get("logFile"))
+    for name, stage, port in (("dev", "开发", int(sys.argv[2])), ("test", "测试", int(sys.argv[3]))):
+        identity = json.dumps(["发布验收", stage, "website"], ensure_ascii=False, separators=(",", ":"))
+        if request.get("root") == "~/releasedeck-trial/" + name:
+            return (request.get("target") == hashlib.sha256(identity.encode()).hexdigest()
+                    and request.get("healthUrl") == f"http://127.0.0.1:{port}/health"
+                    and request.get("logFile") == str(HOME / (name + ".log")))
+    return False
+
+
 async def run_fixture(process):
     # 只执行当前项目已知的 runner，不提供任意 shell，也不读取用户的实际 SSH 配置。
     command = shlex.split(process.command or "")
@@ -49,8 +66,7 @@ async def run_fixture(process):
         len(command) == 4 and command[:3] == ["python3", "-I", "-c"]
         and command[3].startswith(prefix) and command[3].endswith(suffix)
         and zlib.decompress(base64.b64decode(command[3][len(prefix):-len(suffix)])) == RUNNER
-        and request["root"] == "~/服务 'demo'" and request["target"] == "订单/测试/api"
-        and not any(request.get(key) for key in ("healthUrl", "unit", "logFile"))
+        and allowed_target(request)
     )
     if not allowed:
         process.exit(1)

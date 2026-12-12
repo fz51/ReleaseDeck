@@ -4,6 +4,8 @@ import 'dart:math';
 import 'package:crypto/crypto.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 
+import 'preferences.dart';
+
 typedef Json = Map<String, dynamic>;
 
 String requestId() {
@@ -83,9 +85,14 @@ class Service {
 
 class Stage {
   final String name;
-  final bool protected;
+  final bool _guard;
   final List<Service> services;
-  const Stage(this.name, {this.protected = false, this.services = const []});
+  const Stage(this.name, {bool protected = false, this.services = const []})
+      : _guard = protected;
+  // 重建内置环境或读取旧配置时也要保护，不能只依赖新项目的初始值。
+  static bool requiresProtection(String name) =>
+      const {'生产', '灰度'}.contains(name.trim());
+  bool get protected => _guard || requiresProtection(name);
   Stage withServices(List<Service> updated) =>
       Stage(name, protected: protected, services: updated);
   factory Stage.fromJson(Json j) => Stage(j['name'],
@@ -124,6 +131,12 @@ class Target {
   String get caption => '${project.name} / ${stage.name} / ${service.name}';
   (String, String, String) get destination =>
       (identity, service.endpoint, service.root);
+  // 密钥轮换、主机变更或改址均不再沿用旧请求。磁盘上只额外存摘要与随机编号。
+  String receiptKey(String pin) => sha256
+      .convert(utf8
+          .encode(jsonEncode([identity, service.endpoint, service.root, pin])))
+      .toString();
+
   Json command(String action,
           {String expected = '',
           String? expectedRevision,
@@ -149,9 +162,44 @@ class Target {
 class Deck {
   final List<Project> projects;
   final Map<String, String> pins;
-  const Deck({this.projects = const [], this.pins = const {}});
+  final Map<String, String> receipts;
+  const Deck(
+      {this.projects = const [],
+      this.pins = const {},
+      this.receipts = const {}});
+  String? receiptFor(Target t) {
+    final pin = pins[t.service.pinKey];
+    return pin == null ? null : receipts[t.receiptKey(pin)];
+  }
+
+  Deck withReceipt(Target t, String? id) {
+    final pin = pins[t.service.pinKey];
+    if (pin == null) throw StateError('主机未验证');
+    final key = t.receiptKey(pin);
+    final next = {...receipts};
+    if (id == null) {
+      next.remove(key);
+    } else {
+      if (!RegExp(r'^[0-9a-f]{32}$').hasMatch(id)) throw StateError('请求编号无效');
+      next[key] = id;
+    }
+    return Deck(projects: projects, pins: pins, receipts: next);
+  }
+
+  Deck _retain(Deck next) {
+    if (receipts.isEmpty) return next;
+    final retained = <String, String>{};
+    for (final t in next.targets) {
+      final pin = next.pins[t.service.pinKey];
+      if (pin == null) continue;
+      final key = t.receiptKey(pin);
+      if (receipts.containsKey(key)) retained[key] = receipts[key]!;
+    }
+    return Deck(projects: next.projects, pins: next.pins, receipts: retained);
+  }
+
   Deck withProjects(List<Project> changes) =>
-      Deck(projects: changes, pins: pins);
+      _retain(Deck(projects: changes, pins: pins));
   Deck withPin(String key, String? value) {
     final next = {...pins};
     if (value == null) {
@@ -159,7 +207,7 @@ class Deck {
     } else {
       next[key] = value;
     }
-    return Deck(projects: projects, pins: next);
+    return _retain(Deck(projects: projects, pins: next));
   }
 
   Iterable<Target> get targets sync* {
@@ -172,7 +220,12 @@ class Deck {
     }
   }
 
-  Json toJson() => {'schema': 1, 'projects': projects, 'pins': pins};
+  Json toJson() => {
+        'schema': 1,
+        'projects': projects,
+        'pins': pins,
+        if (receipts.isNotEmpty) 'receipts': receipts
+      };
   factory Deck.parse(String data) {
     final Json j = jsonDecode(data);
     if (j['schema'] != 1) throw const FormatException('不支持的配置版本');
@@ -181,7 +234,16 @@ class Deck {
     if (projects.any((p) => p.stages.isEmpty)) {
       throw const FormatException('项目缺少环境');
     }
-    return Deck(projects: projects, pins: Map<String, String>.from(j['pins']));
+    final receipts = Map<String, String>.from(j['receipts'] ?? {});
+    if (receipts.entries.any((entry) =>
+        !RegExp(r'^[0-9a-f]{64}$').hasMatch(entry.key) ||
+        !RegExp(r'^[0-9a-f]{32}$').hasMatch(entry.value))) {
+      throw const FormatException('待核对记录异常');
+    }
+    return Deck(
+        projects: projects,
+        pins: Map<String, String>.from(j['pins']),
+        receipts: receipts);
   }
 }
 
@@ -189,14 +251,67 @@ class DeckStore {
   final SharedPreferences _prefs;
   static const _key = 'releaseDeck.v1';
   DeckStore(this._prefs);
+  static const _options = 'releaseDeck.preferences.v1';
+  static const _checked = 'releaseDeck.updateChecked';
+  Preferences preferences() {
+    try {
+      return Preferences.parse(_prefs.getString(_options));
+    } on FormatException {
+      return const Preferences(
+          autoCheck: false, sessionMinutes: 0, recovered: true);
+    } on TypeError {
+      return const Preferences(
+          autoCheck: false, sessionMinutes: 0, recovered: true);
+    }
+  }
+
+  Future<void> savePreferences(Preferences value) =>
+      _write(_options, jsonEncode(value));
+  // 只缓存时间、公开标签和失败标记。下载时必须再次从 GitHub 取回元数据。
+  ({DateTime? at, String? tag, bool failed}) get lastAttempt {
+    final raw = _prefs.get(_checked);
+    if (raw is String) {
+      if (!raw.startsWith('{')) {
+        return (at: DateTime.tryParse(raw), tag: null, failed: false);
+      }
+      try {
+        final data = jsonDecode(raw);
+        if (data is Json && data['at'] is String) {
+          return (
+            at: DateTime.tryParse(data['at']),
+            tag: data['tag'] is String ? data['tag'] as String : null,
+            failed: data['failed'] == true
+          );
+        }
+      } on FormatException {
+        // 损坏的检查缓存不影响项目配置和下次查询。
+      }
+    }
+    return (at: null, tag: null, failed: false);
+  }
+
+  DateTime? get lastCheck => lastAttempt.at;
+  Future<void> recordCheck(DateTime when, {String? tag, bool failed = false}) =>
+      _write(
+          _checked,
+          jsonEncode({
+            'at': when.toUtc().toIso8601String(),
+            if (tag != null) 'tag': tag,
+            'failed': failed
+          }));
   Deck load() {
     final data = _prefs.getString(_key);
     return data == null ? const Deck() : Deck.parse(data);
   }
 
-  Future<void> save(Deck deck) async {
-    if (!await _prefs.setString(_key, jsonEncode(deck))) {
-      throw StateError('设备存储写入失败');
+  Future<void> save(Deck deck) => _write(_key, jsonEncode(deck));
+  Future<void> _write(String key, String value) async {
+    try {
+      if (!await _prefs.setString(key, value)) throw StateError('设备存储写入失败');
+    } catch (_) {
+      // SharedPreferences 在异步持久化之前更新内存缓存。失败后重新读取。
+      await _prefs.reload();
+      rethrow;
     }
   }
 }

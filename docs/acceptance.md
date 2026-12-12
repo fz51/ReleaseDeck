@@ -2,22 +2,30 @@
 
 ## 进度和结果
 
+[验收范围与证据](acceptance-status.md)区分已经发布的 preview-3 和本次开发版。以下工作台、设置、断线核对改进只在审查代码中。
+
 | 要查的内容 | 去哪里看 |
 | --- | --- |
 | 自动测试、构建状态、失败原因 | [GitHub Actions](https://github.com/fz51/ReleaseDeck/actions/workflows/preview.yml)，打开运行记录后点对应平台和步骤 |
-| 安装包和校验文件 | [预发布版附件](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview.2)，展开 Assets |
+| 安装包和校验文件 | [预发布版附件](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-3)，展开 Assets |
 | 业务项目的发布、日志与回退 | 在 ReleaseDeck 选择项目、环境和服务，连接后查看当前版本、发布历史和日志 |
-| 代码开发与验证记录 | [主分支提交记录](https://github.com/fz51/ReleaseDeck/commits/main/)，每次提交可以追溯改动 |
+| 代码开发与验证记录 | [公开基线](https://github.com/fz51/ReleaseDeck/commit/9f1b1cce8fab86a48472c0982858ebba7940a5e3) 和本次审查分支的提交记录 |
 
-[首轮云构建](https://github.com/fz51/ReleaseDeck/actions/runs/48947048127)的 Windows 工具链准备失败，因此整轮记录显示失败。其他三个桌面或手机安装包已在该次运行发布，iOS 仅有模拟器包。[Windows 补建](https://github.com/fz51/ReleaseDeck/actions/runs/48947857753)已经通过，使用相同的客户端及执行器源码。Windows 单独提供 `.sha256` 文件，其余包见 `SHA256SUMS`。
+[preview-3 同次构建](https://github.com/fz51/ReleaseDeck/actions/runs/48955509315)的验证与五端打包均通过。四个公开包共用 `SHA256SUMS`，包括 Windows x64。[iOS 模拟器附件](https://github.com/fz51/ReleaseDeck/actions/runs/48955509315/artifacts/16608154310)需要登录 GitHub，受保留期限制。历史的 Windows 补建和独立校验文件属于旧版。
+
+## Windows 首次试用
+
+按[安装说明](build.md)先核对下载的 ZIP 和匹配的校验清单，在新目录完整解压并启动 `ReleaseDeck.exe`。不要在压缩包内直接运行。记录来源版本、系统版本、显示缩放和是否出现可交互主窗口。若系统拒绝运行，请保留提示并停止，勿关闭系统保护。
 
 ## 先试界面
 
 打开客户端，新建项目「发布验收」，确认默认有开发、测试、灰度和生产环境。添加一个自定义环境「验收」，打开操作保护，重启应用确认配置保留。这一步不需要服务器。
 
+开发版另验「设置与更新」。保存深色主题、默认项目和验收环境、每次连接都验证，关闭自动检查。重启时应回到所选环境，不应自动连接。用键盘打开设置、移到保存按钮及退回工作台。未保存的改动不应生效。
+
 ## 用两个小包验证发布
 
-下载 [site-v1.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/main/test/fixtures/site-v1.zip) 和 [site-v2.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/main/test/fixtures/site-v2.zip)，保持 ZIP 格式。每个包只包含静态页面 `index.html` 和版本标记 `version.txt`。
+下载 [site-v1.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/v0.1.0-preview-3/test/fixtures/site-v1.zip) 和 [site-v2.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/v0.1.0-preview-3/test/fixtures/site-v2.zip)，保持 ZIP 格式。每个包只包含静态页面 `index.html` 和版本标记 `version.txt`。
 
 1. 按[主机接入说明](runner.md)准备一台测试 Linux 主机，使用有可写家目录、可执行 Python 3.9+、可通过 SSH 和 SFTP 登录的测试账号。请勿使用已有站点目录。
 2. 选择「开发」，添加服务 `website`。填写主机、端口和用户，部署目录用 `~/releasedeck-trial/dev`。首次验收留空 systemd、健康检查和日志路径。选择「连接并查看」，通过独立可信渠道核对指纹。首次应该没有版本。

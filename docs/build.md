@@ -11,7 +11,7 @@ RELEASEDECK_SSH_TEST_PYTHON=build/transport-venv/bin/python3 flutter test
 python3 -B -m unittest discover -s test -p 'test_*.py'
 ```
 
-在 macOS 或 Linux 上执行以上完整回归。单独运行 `flutter test` 且未设置 `RELEASEDECK_SSH_TEST_PYTHON` 时会跳过 SSH/SFTP 回环。回环服务只监听本机，使用临时凭据和目录，覆盖上传、回退、旧确认失效和远端已保存但响应丢失的情形。
+在 macOS 或 Linux 上执行以上完整回归。单独运行 `flutter test` 且未设置 `RELEASEDECK_SSH_TEST_PYTHON` 时会跳过 SSH/SFTP 回环。回环服务只监听本机，使用临时凭据和目录，覆盖上传、回退、旧确认失效和远端已保存但响应丢失的情形。Linux 另有从空配置操作真实回环服务的整条界面用例。需要离线复验时先准备相同 SDK 和锁定的 pub 缓存，执行 `dart pub get --offline --enforce-lockfile`，给分析和测试加 `--no-pub`。截图和联网下载另见[验收记录](acceptance-status.md)。
 
 ## 获取预览包
 
@@ -19,7 +19,11 @@ python3 -B -m unittest discover -s test -p 'test_*.py'
 
 [构建流程](../.github/workflows/preview.yml)对主分支和拉取请求只做验证。预览标签推送或手动运行通过验证后，五个平台独立构建，逐个检查归档和关键文件。Actions 下载的外层压缩包需先解压。工作流不连接业务服务器，也不读取正式签名凭据。
 
-推送匹配 `v*.*.*-preview.*` 的标签（例如 `v0.1.0-preview.1`）会自动创建 GitHub 预发布版。如首次启用流程时标签事件没有触发，可对包含该工作流的预览标签手动运行，已有发布不会被覆盖。只有发布任务拥有仓库内容写权限。部分平台构建失败时，仍会发布成功并通过检查的 Android、Linux、Windows 或 macOS 包及 `SHA256SUMS`，iOS 模拟器包仅在 Actions 提供。若项目验证失败、流程被取消或没有可发布的包，则不发布。归档检查无法代替真机运行测试。
+本次审查的流程先从非标签分支手动验包，`platform=all` 代表五端。可选 `preview_number` 是 1–9 位正整数，用于注入待测标识 `v版本-preview-序号`，留空则显示开发版。五端通过 `--dart-define` 传入 `RELEASEDECK_TAG` 和 `RELEASEDECK_BUILD`（提交前十位）。开发版显示 `0.1.0+2` 并以 preview-3 比较更新，不用原生版本号猜测预览序号。修改版本时需同步 `pubspec.yaml` 和 `lib/preferences.dart`。
+
+**发布边界**　推送触发器仍仅匹配 `v*.*.*-preview.*` 的点号标签。标签主版本、次版本和修订号须与应用一致。历史连字符形式 `v0.1.0-preview-3` 可由客户端识别，但推送这种标签不会触发自动发布。只有符合点号标签条件的完整运行在验证和五端矩阵全部成功、包齐备后才能执行创建预发布版的写入任务。不会覆盖已有版本。非标签手动运行和单平台补建只保留 Actions 附件。公开包包括 Android、Linux、Windows、macOS 及 `SHA256SUMS`，iOS 模拟器包仅在 Actions 提供。
+
+归档检查覆盖目标架构、启动器、引擎、应用代码及内嵌执行器一致性。Windows 另在带空格和中文的目录重新解压，启动并等待 Flutter 首帧后主窗口可响应，再关闭测试进程。本轮仅完成脚本检查，尚未运行该 Windows 作业。
 
 从预发布版下载文件后，可在 macOS 或 Linux 上执行 `shasum -a 256 文件名`，在 Windows 上执行 `Get-FileHash 文件名 -Algorithm SHA256`，与同次发布的 `SHA256SUMS` 对照。
 
@@ -30,6 +34,16 @@ python3 -B -m unittest discover -s test -p 'test_*.py'
 | Windows x64 | `ReleaseDeck-windows-x64.zip` | 完整解压后运行 `ReleaseDeck.exe`，保留同目录 DLL 和 `data` |
 | Linux x64 | `ReleaseDeck-linux-x64.tar.gz` | 解压后运行 `./bundle/releasedeck`，保留 `lib` 和 `data` |
 | iOS 模拟器 | `ReleaseDeck-ios-simulator.zip` | 在 Mac 打开 Xcode 的 Simulator，将解压出的 `Runner.app` 拖入已启动的兼容模拟器。该包无法安装到 iPhone 真机 |
+
+## 应用更新和安装边界
+
+审查版默认在启动后向 GitHub 公开 releases 列表查询一次。距离上次尝试不足 24 小时跳过，手动检查可随时重试。可在设置关闭自动检查。请求不包含项目、主机、指纹或认证信息。比较正式版和带 `preview.`、`preview-` 的数字标签，排除草稿和来源不符的记录。查询失败、限流、超时、取消均在设置中显示。
+
+- Windows x64、Linux x64 在有新版本时可选择空目录下载。客户端限制 GitHub HTTPS 附件来源、重定向目标及文件大小，核对同版本的 `SHA256SUMS` 和 API 提供的可用摘要。先写临时文件，再校验实际落盘数据。取消、校验失败或文件重名时不替换现有包。
+- Mac 使用只读文件授权，Android 预览签名可能随构建变化，iOS 仅支持模拟器。这些平台提供发布页地址及安装说明，尚无端内校验下载。
+- 校验值与包在同一发行渠道，不能证明独立的发布者身份。现有 Windows 便携包缺少 Authenticode 发布者签名和受信安装器。**没有后台安装、自动覆盖或已验证的无损升级。** 旧版没有更新入口，无法自行获得本轮代码。
+- Windows 验收请在隔离账号下确认匹配的 VC++ x64 运行库，备份本机应用配置，关闭客户端，保留旧目录，解压新包到独立目录。以同一系统账号启动，检查旧项目、指纹和偏好是否保留，再重启并重新认证。若系统拦截软件，请停止并核对来源。不要关闭系统保护、强制卸载或删除旧数据。
+- 启用自动安装前需要稳定发布者身份、对签名和版本的独立校验、可信安装或替换流程、失败可恢复的配置迁移。在同一原生系统用旧版配置验证升级、篡改拒绝、降级拒绝和失败恢复后再开放此能力。
 
 ## 本机构建
 

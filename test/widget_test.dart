@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:convert';
 
 import 'package:flutter/material.dart';
@@ -32,10 +33,10 @@ class TestTransport extends SshTransport {
       String? privateKey,
       String? localPath,
       String? expectedSha256,
-      void Function()? onDispatch,
+      FutureOr<void> Function()? onDispatch,
       void Function(double)? progress}) async {
     if (!await verify(fingerprint)) throw const TransportFailure('拒绝未知指纹');
-    onDispatch?.call();
+    await onDispatch?.call();
     calls.add(request);
     if (respond != null) return respond!(request);
     return {

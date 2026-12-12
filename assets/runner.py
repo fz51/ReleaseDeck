@@ -3,6 +3,7 @@
 import datetime
 import fcntl
 import hashlib
+import http.client
 import json
 import os
 from pathlib import Path
@@ -134,6 +135,8 @@ def read_snapshot(req, state):
                 result["queriedChange"] = {
                     key: item[key] for key in ("requestId", "action", "version", "ok")}
                 break
+    if req["action"] == "status":
+        result["runtime"] = runtime_status(req, state)
     return result
 
 
@@ -251,22 +254,50 @@ def require_inactive(unit):
             "首次发布需要已安装且未运行的专属 systemd 服务")
 
 
+def probe(unit, url):
+    # 只读检查。配置了两项时，单元和 HTTP 都必须正常。
+    if unit and not systemd("is-active", unit):
+        return False
+    if not url:
+        return True
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(url, timeout=3) as response:
+        return 200 <= response.status < 300
+
+
+def runtime_status(req, state):
+    # 只检查已经验证并绑定过的目标。旧记录只有 requiresHttp，无法核实具体地址。
+    if not state["current"]:
+        return "unverified"
+    unit = field(req, "unit")
+    url = field(req, "healthUrl")
+    if (unit and not re.fullmatch(UNIT, unit)) or unit.removesuffix(".service") != state.get("unit"):
+        return "unverified"
+    if url or state.get("requiresHttp") or "healthUrlSha256" in state:
+        if not url or hashlib.sha256(url.encode()).hexdigest() != state.get("healthUrlSha256"):
+            return "unverified"
+    if not unit and not url:
+        return "files"
+    # 单次查询不重试、不重启。探测失败不覆盖发布结果，也不阻止人工回退。
+    try:
+        if probe(unit, url):
+            return "http_ok" if url else "systemd_active"
+    except (OSError, ValueError, http.client.HTTPException, subprocess.TimeoutExpired):
+        pass
+    return "unhealthy"
+
+
 def activate(unit, url):
     if unit:
         require(systemd("restart", unit), "systemd 重启失败，请检查单元、授权及日志")
     if not unit and not url:
         return "files"
     until = time.monotonic() + HEALTH_TIMEOUT
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     while True:
         try:
-            if not unit or systemd("is-active", unit):
-                if not url:
-                    return "systemd"
-                with opener.open(url, timeout=3) as response:
-                    if 200 <= response.status < 300:
-                        return "http"
-        except (OSError, subprocess.TimeoutExpired):
+            if probe(unit, url):
+                return "http" if url else "systemd"
+        except (OSError, http.client.HTTPException, subprocess.TimeoutExpired):
             pass
         require(time.monotonic() < until, "服务未通过就绪检查")
         time.sleep(1)
@@ -289,21 +320,29 @@ def read_logs(req, state):
         with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
             info = os.fstat(stream.fileno())
             require(stat.S_ISREG(info.st_mode), "日志必须是普通文件")
-            stream.seek(max(0, info.st_size - LOG_BYTES))
-            tail = stream.read(LOG_BYTES).decode("utf-8", errors="replace")
+            stream.seek(max(0, info.st_size - LOG_BYTES - 1))
+            tail = stream.read(LOG_BYTES + 1)
     elif unit:
         require(re.fullmatch(UNIT, unit), "systemd 单元名无效")
+        if state["current"]:
+            require(unit.removesuffix(".service") == state["unit"],
+                    "日志单元与已有服务不一致，请核实目标")
         result = subprocess.run(
             ["journalctl", "--no-pager", "-u", unit, "-n", "200"], timeout=10,
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         require(result.returncode == 0, "读取 journalctl 失败，请检查权限")
-        tail = result.stdout[-LOG_BYTES:].decode("utf-8", errors="replace")
+        tail = result.stdout
     else:
         tail = "\n".join(
             "{} {} {} {}".format(item["at"], item["action"], item["version"],
                                  "成功" if item["ok"] else item["error"])
-            for item in reversed(state["history"][:50]))
-    return redact("\n".join(tail.splitlines()[-200:]))
+            for item in reversed(state["history"][:50])).encode()
+    if len(tail) > LOG_BYTES:
+        # 多看边界前的一个字节。首行若被截断，可能已丢失 token= 等敏感字段名。
+        tail = tail[-LOG_BYTES - 1:].partition(b"\n")[2]
+    lines = tail.decode("utf-8", errors="replace").splitlines()[-200:]
+    # 非法 UTF-8 的替换字符和脱敏占位符可能使结果变长。
+    return redact("\n".join(lines)).encode()[-LOG_BYTES:].decode("utf-8", errors="ignore")
 
 
 def describe(exc):
@@ -351,9 +390,13 @@ def change(req, root, state):
         require(signed["expectedRevision"] == revision(state),
                 "发布记录已变化，请刷新后重新确认")
     binding = unit.removesuffix(".service")
+    health_digest = hashlib.sha256(url.encode()).hexdigest() if url else ""
     if before:
         require(binding == state["unit"], "systemd 单元与已有服务不一致，请核实目标")
         require(not state.get("requiresHttp") or url, "不能省略已有服务的 HTTP 就绪检查")
+        if "healthUrlSha256" in state:
+            require(health_digest == state["healthUrlSha256"],
+                    "HTTP 就绪检查地址与已有服务不一致，请核实目标")
     elif unit:
         require_inactive(unit)
     version = field(req, "version")
@@ -403,6 +446,10 @@ def change(req, root, state):
         reason = describe(exc)
         if switched:
             try:
+                if before:
+                    # 就绪检查期间旧版本也可能被写入，不能重新启动未验证的内容。
+                    require(tree_hash(releases / before) == state["digests"][before],
+                            "原版本文件有变动，已停止自动恢复")
                 switch(root, before)
                 if before:
                     activate(unit, url)
@@ -420,6 +467,9 @@ def change(req, root, state):
         state["previous"] = before
         state["unit"] = binding
         state["requiresHttp"] = bool(url)
+        if url:
+            # 旧记录仅要求提供地址。首次验证成功后绑定摘要，防止另一环境代答。
+            state["healthUrlSha256"] = health_digest
     if record.get("restored", True):
         state["pending"] = None
     state["history"].insert(0, record)
@@ -463,8 +513,16 @@ def run(req):
                    if expected else not os.path.lexists(current))
         if not matches or state["pending"]:
             # 待核实时仍可排障，但查看日志不能把未知状态刷新为允许发布。
-            logs = {"logs": read_logs(req, state)} if action == "logs" else {}
-            return snapshot(state, ok=False, pending=True, error="变更中断或版本指向异常，请人工核实", **logs)
+            result = snapshot(state, ok=False, pending=True, error="变更中断或版本指向异常，请人工核实")
+            if action == "status":
+                result["runtime"] = "unverified"
+            if action == "logs":
+                try:
+                    result["logs"] = read_logs(req, state)
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    # 日志不可用也必须保留待核实标记和请求编号。
+                    result["error"] += "。读取日志失败，" + describe(exc)
+            return result
         if writing:
             try:
                 return change(req, root, state)

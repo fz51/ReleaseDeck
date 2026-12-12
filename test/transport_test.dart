@@ -9,6 +9,8 @@ import 'package:releasedeck/auth.dart';
 import 'package:releasedeck/deck.dart';
 import 'package:releasedeck/transport.dart';
 
+import 'loopback.dart';
+
 void main() {
   TestWidgetsFlutterBinding.ensureInitialized();
   const transport = SshTransport();
@@ -115,26 +117,12 @@ void main() {
 
   // 可选本地集成测试，设置此环境变量为安装了 asyncssh 和 bcrypt 的 Python 解释器。
   final python = Platform.environment['RELEASEDECK_SSH_TEST_PYTHON'];
+  final skipSsh =
+      python == null ? '可选集成测试需要 RELEASEDECK_SSH_TEST_PYTHON' : false;
+
   test('回环 SSH 指纹、私钥、SFTP、制品校验、发布、日志与回退', () async {
-    final home = await Directory.systemTemp.createTemp('releasedeck-loopback-');
-    addTearDown(() => home.delete(recursive: true));
-    final server =
-        await Process.start(python!, ['test/ssh_fixture.py', home.path]);
-    final errors = server.stderr.transform(utf8.decoder).join();
-    addTearDown(() async {
-      await server.stdin.close();
-      final code = await server.exitCode.timeout(const Duration(seconds: 5),
-          onTimeout: () {
-        server.kill();
-        return -1;
-      });
-      if (code != 0) fail(await errors);
-    });
-    final first = await server.stdout
-        .transform(utf8.decoder)
-        .transform(const LineSplitter())
-        .first;
-    final config = jsonDecode(first) as Map<String, dynamic>;
+    final home = await newHome();
+    final config = await startSsh(python!, home);
     final artifact = File('${home.path}/bundle');
     final inbox = Directory('${home.path}/.releasedeck-inbox');
     final auth = File('${home.path}/auth');
@@ -217,6 +205,7 @@ void main() {
     expect((await send(second))['current'], 'v2');
     expect((await send({'action': 'logs'}))['logs'], contains('v2'));
     final firstStatus = await send(status);
+    expect(firstStatus['runtime'], 'files');
     final rollback = {
       'action': 'rollback',
       'requestId': '2' * 32,
@@ -269,7 +258,210 @@ void main() {
     // 强制远端在响应前断开，不能把中断当成执行成功。
     await expectLater(send({...status, 'requestId': '0' * 32}),
         throwsA(isA<TransportFailure>()));
-  },
-      skip: python == null ? '可选集成测试需要 RELEASEDECK_SSH_TEST_PYTHON' : false,
-      timeout: const Timeout(Duration(minutes: 2)));
+  }, skip: skipSsh, timeout: const Timeout(Duration(minutes: 2)));
+
+  test('双环境 ZIP 经 SSH 发布，HTTP 就绪失败时验证并发锁、恢复、旧确认和日志隔离', () async {
+    final (:home, :dev, :stage, :config, :development, :testing) =
+        await startTrial(python!);
+    expect(development.identity, isNot(testing.identity));
+
+    // 两个客户端分别用口令和私钥认证，所有操作均通过独立 SSH 连接执行。
+    Future<Json> send(Target t, String action,
+        {Json? confirmed,
+        String version = '',
+        String file = '',
+        String? digest,
+        bool otherDevice = false,
+        String? lookup}) {
+      final s = t.service;
+      return transport.run(
+          host: s.host,
+          port: s.port,
+          user: s.user,
+          password: otherDevice ? '' : config['password'],
+          privateKey: otherDevice ? config['privateKey'] : null,
+          verify: (v) async => v == config['fingerprint'],
+          request: t.command(action,
+              expected: confirmed?['current'] ?? '',
+              expectedRevision: confirmed?['revision'],
+              lookupRequestId: lookup,
+              version: version,
+              file: file),
+          localPath: file.isEmpty ? null : 'test/fixtures/$file',
+          expectedSha256: digest);
+    }
+
+    final blank = await send(development, 'status');
+    expect(blank['current'], '');
+    expect(blank['runtime'], 'unverified');
+    final first = await send(development, 'deploy',
+        confirmed: blank, version: 'v1', file: 'site-v1.zip');
+    expect(first['ok'], isTrue, reason: first['error']);
+    expect(first['history'].first['verified'], 'http');
+    expect(await dev.page(), contains('<h1>v1</h1>'));
+    final second = await send(development, 'deploy',
+        confirmed: first, version: 'v2', file: 'site-v2.zip');
+    expect(second['ok'], isTrue, reason: second['error']);
+    expect(await dev.page(), contains('<h1>v2</h1>'));
+    final old = await send(development, 'status', otherDevice: true);
+    expect(old['current'], 'v2');
+    expect(old['previous'], 'v1');
+    expect(old['runtime'], 'http_ok');
+    final testBlank = await send(testing, 'status', otherDevice: true);
+    expect(testBlank['history'], isEmpty);
+    expect(testBlank['current'], '');
+
+    // 故意让 v3 带着 v1 的版本标记。第一次真实 503 表明已切换且仍持锁，
+    // 此时另一设备对同一目标的回退应被拒绝，但能独立发布到测试环境。
+    Future<Json> whileBusy() async {
+      await dev.unhealthy.future.timeout(const Duration(seconds: 30));
+      final busy = await send(development, 'rollback',
+          confirmed: old, version: 'v1', otherDevice: true);
+      expect(busy['ok'], isFalse);
+      expect(busy['busy'], isTrue);
+      final published = await send(testing, 'deploy',
+          confirmed: testBlank,
+          version: 'v2',
+          file: 'site-v2.zip',
+          digest: second['sha256'],
+          otherDevice: true);
+      expect(published['ok'], isTrue, reason: published['error']);
+      expect(published['sha256'], second['sha256']);
+      expect(await stage.page(), contains('<h1>v2</h1>'));
+      return published;
+    }
+
+    final results = await Future.wait([
+      send(development, 'deploy',
+          confirmed: second, version: 'v3', file: 'site-v1.zip'),
+      whileBusy(),
+    ]);
+    final failure = results.first;
+    expect(failure['ok'], isFalse);
+    expect(failure['error'], contains('就绪检查'));
+    expect(failure['pending'], isFalse);
+    expect(failure['history'].first['restored'], isTrue);
+    expect(failure['history'].first['version'], 'v3');
+    expect(failure['current'], 'v2');
+    expect(failure['previous'], 'v1');
+    expect(failure['revision'], isNot(old['revision']));
+    // 补偿后必须先验证旧版本，再结束原请求。
+    expect(
+        (await dev.log.readAsLines()).last, contains('dev GET /health 200 v2'));
+    expect(await dev.page(), contains('<h1>v2</h1>'));
+
+    final stale = await send(development, 'rollback',
+        confirmed: old, version: 'v1', otherDevice: true);
+    expect(stale['ok'], isFalse);
+    expect(stale['error'], contains('重新确认'));
+    expect(stale['history'], failure['history']);
+    final fresh = await send(development, 'status',
+        otherDevice: true, lookup: failure['revision']);
+    expect(fresh['queriedChange']['ok'], isFalse);
+    expect(fresh['runtime'], 'http_ok');
+    final rolledBack = await send(development, 'rollback',
+        confirmed: fresh, version: 'v1', otherDevice: true);
+    expect(rolledBack['ok'], isTrue, reason: rolledBack['error']);
+    expect(rolledBack['sha256'], first['sha256']);
+    expect(rolledBack['history'].first['verified'], 'http');
+    expect(await dev.page(), contains('<h1>v1</h1>'));
+    expect(await stage.page(), contains('<h1>v2</h1>'));
+
+    // 查询期间短暂不可用，只应影响本次运行状态，不改变版本、历史和另一环境。
+    dev.maintenance = true;
+    final offline = await send(development, 'status');
+    expect(offline['ok'], isTrue);
+    expect(offline['runtime'], 'unhealthy');
+    expect(offline['current'], 'v1');
+    expect(offline['history'], rolledBack['history']);
+    final testStatus = await send(testing, 'status');
+    expect(testStatus['runtime'], 'http_ok');
+    dev.maintenance = false;
+    final back = await send(development, 'status');
+    expect(back['runtime'], 'http_ok');
+    expect(back['revision'], rolledBack['revision']);
+
+    final devLog = await send(development, 'logs');
+    final testLog = await send(testing, 'logs', lookup: failure['revision']);
+    expect(testLog['queriedChange'], isNull);
+    expect(testLog['history'], results.last['history']);
+    expect(testLog['current'], 'v2');
+    expect(devLog['logs'], contains('dev GET /health 503 v1'));
+    expect(testLog['logs'], contains('test GET /health 200 v2'));
+    expect(devLog['logs'], isNot(contains('test GET /')));
+    expect(testLog['logs'], isNot(contains('dev GET /')));
+    for (final log in [devLog, testLog]) {
+      expect(log['logs'], contains('token=***'));
+      expect(log['logs'], isNot(contains('fixture-secret')));
+    }
+    expect(await Directory('${home.path}/.releasedeck-inbox').list().toList(),
+        isEmpty);
+
+    // 手动截图时才导出测试结果。固定输出位置，不允许环境变量指定任意文件。
+    const output = 'build/workbench-captures/acceptance.json';
+    if (Platform.environment['RELEASEDECK_ACCEPTANCE_OUTPUT'] == output) {
+      final data = {
+        'project': development.project.name,
+        'stage': development.stage.name,
+        'service': development.service.name,
+        'success': _snapshot(old),
+        'restored': _snapshot(failure),
+        'afterRestore': _snapshot(fresh),
+        'logs': _snapshot(devLog),
+        'rollback': _snapshot(back),
+        'testing': _snapshot(testStatus),
+      };
+      final file = File(output);
+      await file.parent.create(recursive: true);
+      await file
+          .writeAsString(const JsonEncoder.withIndent('  ').convert(data));
+    }
+  }, skip: skipSsh, timeout: const Timeout(Duration(minutes: 3)));
+}
+
+// 只保留工作台需要的公开状态。请求、签名、配置、凭据和文件路径都不导出。
+Json _snapshot(Json status) {
+  Json select(Json row, List<String> keys) => {
+        for (final key in keys)
+          if (row.containsKey(key)) key: row[key],
+        if (row['error'] == '服务未通过就绪检查，已恢复至 v2') 'error': row['error'],
+      };
+
+  final logs = status['logs'] as String?;
+  if (logs != null) {
+    // 即使日志格式或脱敏规则发生变化，也不能把未知文本写入截图数据。
+    final safe =
+        RegExp(r'^dev GET /(health|index\.html) (200|503) v[12] token=\*\*\*$');
+    if (!logs.split('\n').every(safe.hasMatch)) {
+      throw StateError('验收日志包含非预期内容，已停止导出');
+    }
+  }
+  return {
+    ...select(status, const [
+      'ok',
+      'busy',
+      'pending',
+      'runtime',
+      'current',
+      'previous',
+      'revision',
+      'sha256',
+      'previousSha256'
+    ]),
+    'history': [
+      for (final row in status['history'] as List)
+        select(row, const [
+          'at',
+          'action',
+          'version',
+          'from',
+          'ok',
+          'verified',
+          'restored',
+          'requestId',
+          'sha256'
+        ]),
+    ],
+    if (logs != null) 'logs': logs,
+  };
 }

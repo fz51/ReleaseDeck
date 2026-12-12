@@ -2,11 +2,6 @@ import 'package:flutter/material.dart';
 
 import 'deck.dart';
 
-const _accent = Color(0xff4056d5);
-const _ink = Color(0xff172641);
-const _muted = Color(0xff607089);
-const _border = Color(0xffe3e8f2);
-
 /// 仅展示当前服务的远端快照。登录、权限确认和网络请求由外层统一处理。
 class Activity extends StatefulWidget {
   const Activity(
@@ -24,6 +19,11 @@ class Activity extends StatefulWidget {
 }
 
 class _ActivityState extends State<Activity> {
+  final Set<String> _expanded = {};
+  Color get _accent => Theme.of(context).colorScheme.primary;
+  Color get _ink => Theme.of(context).colorScheme.onSurface;
+  Color get _muted => Theme.of(context).colorScheme.onSurfaceVariant;
+  Color get _border => Theme.of(context).colorScheme.outlineVariant;
   final _filter = TextEditingController();
   late bool _showLogs = widget.status?.containsKey('logs') ?? false;
   int _limit = 5;
@@ -34,6 +34,7 @@ class _ActivityState extends State<Activity> {
     // 切换服务时清除本地筛选，不保留上个服务日志或展开进度。
     if (oldWidget.service != widget.service) {
       _filter.clear();
+      _expanded.clear();
       _limit = 5;
       _showLogs = widget.status?.containsKey('logs') ?? false;
     } else if (oldWidget.status != widget.status) {
@@ -57,10 +58,10 @@ class _ActivityState extends State<Activity> {
   @override
   Widget build(BuildContext context) {
     return Material(
-      color: Colors.white,
+      color: Theme.of(context).colorScheme.surface,
       shape: RoundedRectangleBorder(
           borderRadius: BorderRadius.circular(18),
-          side: const BorderSide(color: _border)),
+          side: BorderSide(color: _border)),
       child: LayoutBuilder(builder: (context, constraints) {
         final compact = constraints.maxWidth < 480;
         return Padding(
@@ -89,8 +90,12 @@ class _ActivityState extends State<Activity> {
                         label: Text(_showLogs ? '刷新日志' : '查看日志'),
                       ),
                     ]),
-                const Divider(height: 24, color: _border),
-                if (_showLogs) ..._logs(compact) else ..._history(),
+                Divider(height: 24, color: _border),
+                if (_showLogs)
+                  ..._logs(compact)
+                else
+                  ..._history(constraints.maxWidth < 740 ||
+                      MediaQuery.textScalerOf(context).scale(16) > 19),
               ],
             ));
       }),
@@ -105,7 +110,7 @@ class _ActivityState extends State<Activity> {
           style: TextButton.styleFrom(
             padding: const EdgeInsets.symmetric(horizontal: 12),
             backgroundColor:
-                selected ? const Color(0xffedf0ff) : Colors.transparent,
+                selected ? _accent.withOpacity(0.1) : Colors.transparent,
             foregroundColor: selected ? _accent : _muted,
             shape:
                 RoundedRectangleBorder(borderRadius: BorderRadius.circular(10)),
@@ -118,78 +123,156 @@ class _ActivityState extends State<Activity> {
         ));
   }
 
-  List<Widget> _history() {
+  List<Widget> _history(bool compact) {
     final raw = widget.status?['history'];
     if (raw is! List || raw.isEmpty) {
       return [
         _empty(Icons.history_rounded, raw is List ? '暂无发布记录' : '连接服务器后查看发布历史')
       ];
     }
-    // 远端已经按时间倒序返回记录，避免重复排序或把失败操作误标为当前版本。
     return [
-      for (final entry in raw.whereType<Json>().take(_limit)) _record(entry),
+      if (!compact)
+        Container(
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+            decoration: BoxDecoration(
+                color: _muted.withOpacity(0.07),
+                borderRadius: BorderRadius.circular(8)),
+            child: DefaultTextStyle.merge(
+                style: TextStyle(
+                    color: _muted, fontSize: 13, fontWeight: FontWeight.w600),
+                child: const Row(children: [
+                  Expanded(flex: 4, child: Text('版本变更')),
+                  Expanded(flex: 3, child: Text('执行结果')),
+                  Expanded(flex: 3, child: Text('验证方式')),
+                  Expanded(flex: 4, child: Text('执行时间 · 本地')),
+                  SizedBox(width: 24),
+                ]))),
+      for (final entry in raw.whereType<Json>().take(_limit))
+        _record(entry, compact),
       if (raw.length > _limit)
         TextButton(
-          onPressed: () => setState(() => _limit += 10),
-          child: Text('查看更多记录（剩余 ${raw.length - _limit} 条）'),
-        ),
+            onPressed: () => setState(() => _limit += 10),
+            child: Text('查看更多记录（剩余 ${raw.length - _limit} 条）')),
     ];
   }
 
-  Widget _record(Json entry) {
+  Widget _record(Json entry, bool compact) {
+    final dark = Theme.of(context).brightness == Brightness.dark;
     final success = entry['ok'] == true;
-    final color = success ? const Color(0xff087c66) : const Color(0xffb83242);
+    final color = success
+        ? (dark ? const Color(0xff75e8cd) : const Color(0xff007963))
+        : Theme.of(context).colorScheme.error;
     final from = entry['from'] as String? ?? '';
     final version = entry['version'] as String? ?? '';
     final action = entry['action'] == 'rollback' ? '回退' : '发布';
     final date = DateTime.tryParse(entry['at'] as String? ?? '')?.toLocal();
+    final at = date == null ? '时间未知' : date.toString().split('.').first;
     final digest = entry['sha256'] as String? ?? '';
-    return Padding(
-        padding: const EdgeInsets.symmetric(vertical: 10),
-        child: Row(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Icon(
-                success
-                    ? Icons.check_circle_outline_rounded
-                    : Icons.error_outline_rounded,
-                color: color,
-                size: 21),
-            const SizedBox(width: 10),
-            Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                  Wrap(
-                      spacing: 10,
-                      runSpacing: 4,
-                      crossAxisAlignment: WrapCrossAlignment.center,
-                      children: [
-                        Text(from.isEmpty ? version : '$from → $version',
-                            style: const TextStyle(
-                                color: _ink, fontWeight: FontWeight.w700)),
-                        Text('$action${success ? "成功" : "失败"}',
-                            style: TextStyle(
-                                color: color,
-                                fontWeight: FontWeight.w600,
-                                fontSize: 13)),
-                      ]),
-                  if (date != null)
-                    Text(date.toString().split('.').first,
-                        style: const TextStyle(
-                            color: _muted, fontSize: 12, height: 1.8)),
-                  if (!success && entry['error'] != null)
-                    SelectableText(entry['error'].toString(),
-                        style: TextStyle(color: color)),
-                  if (digest.isNotEmpty)
-                    SelectableText('SHA-256  $digest',
-                        style: const TextStyle(
-                            color: _muted,
-                            fontFamily: 'monospace',
-                            fontSize: 11)),
-                ])),
-          ],
-        ));
+    final rid = entry['requestId'] as String? ?? '';
+    final expanded = _expanded.contains(rid);
+    final how = switch (entry['verified']) {
+      'http' => 'HTTP 就绪',
+      'systemd' => 'systemd 运行',
+      'files' => '文件切换',
+      _ => entry['restored'] == true
+          ? '已恢复原版本'
+          : entry['restored'] == false
+              ? '恢复失败'
+              : '未记录',
+    };
+    final revision = Text(from.isEmpty ? version : '$from  →  $version',
+        maxLines: expanded ? null : 1,
+        overflow: expanded ? TextOverflow.visible : TextOverflow.ellipsis,
+        style:
+            TextStyle(fontSize: 14, fontWeight: FontWeight.w600, color: _ink));
+    final result = Align(
+        alignment: Alignment.centerLeft,
+        child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 4, horizontal: 9),
+            decoration: BoxDecoration(
+                color: color.withOpacity(0.09),
+                borderRadius: BorderRadius.circular(7)),
+            child: Row(mainAxisSize: MainAxisSize.min, children: [
+              Icon(
+                  success
+                      ? Icons.check_circle_outline_rounded
+                      : Icons.error_outline_rounded,
+                  size: 15,
+                  color: color),
+              const SizedBox(width: 5),
+              Flexible(
+                  child: Text('$action${success ? "成功" : "失败"}',
+                      style: TextStyle(
+                          color: color,
+                          fontSize: 12,
+                          fontWeight: FontWeight.w600))),
+            ])));
+    final arrow = Icon(expanded ? Icons.expand_less : Icons.expand_more,
+        size: 21, color: _muted);
+    void toggle() => setState(() {
+          if (expanded) {
+            _expanded.remove(rid);
+          } else {
+            _expanded.add(rid);
+          }
+        });
+    return Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
+      Semantics(
+          button: true,
+          hint: expanded ? '收起详情' : '查看请求编号和摘要',
+          child: InkWell(
+              borderRadius: BorderRadius.circular(8),
+              onTap: toggle,
+              child: Padding(
+                  padding: EdgeInsets.symmetric(
+                      horizontal: compact ? 2 : 14, vertical: 14),
+                  child: compact
+                      ? Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                              Row(children: [
+                                Expanded(child: revision),
+                                const SizedBox(width: 6),
+                                Flexible(child: result),
+                                arrow
+                              ]),
+                              const SizedBox(height: 5),
+                              Text('$at  ·  $how',
+                                  style:
+                                      TextStyle(color: _muted, fontSize: 12)),
+                            ])
+                      : Row(children: [
+                          Expanded(flex: 4, child: revision),
+                          Expanded(flex: 3, child: result),
+                          Expanded(
+                              flex: 3,
+                              child: Text(how,
+                                  style:
+                                      TextStyle(color: _muted, fontSize: 13))),
+                          Expanded(
+                              flex: 4,
+                              child: Text(at,
+                                  style:
+                                      TextStyle(color: _muted, fontSize: 13))),
+                          SizedBox(width: 24, child: arrow),
+                        ])))),
+      if (!success && entry['error'] != null)
+        Padding(
+            padding: const EdgeInsets.only(left: 12, bottom: 10),
+            child: SelectableText(entry['error'].toString(),
+                style: TextStyle(color: color))),
+      if (expanded)
+        Padding(
+            padding: const EdgeInsets.fromLTRB(12, 0, 12, 14),
+            child: SelectableText(
+                [
+                  if (rid.isNotEmpty) '请求编号  $rid',
+                  if (digest.isNotEmpty) 'SHA-256  $digest',
+                  if (digest.isEmpty && rid.isEmpty) '此记录没有请求编号或摘要',
+                ].join('\n'),
+                style: TextStyle(color: _muted, height: 1.8, fontSize: 13))),
+      Divider(height: 1, color: _border),
+    ]);
   }
 
   List<Widget> _logs(bool compact) {
@@ -207,7 +290,7 @@ class _ActivityState extends State<Activity> {
         .where((line) => line.toLowerCase().contains(query))
         .join('\n');
     return [
-      Text(source, style: const TextStyle(color: _muted, fontSize: 13)),
+      Text(source, style: TextStyle(color: _muted, fontSize: 13)),
       const SizedBox(height: 12),
       TextField(
         controller: _filter,
@@ -238,7 +321,8 @@ class _ActivityState extends State<Activity> {
         Container(
           constraints: BoxConstraints(maxHeight: compact ? 300 : 420),
           decoration: BoxDecoration(
-              color: _ink, borderRadius: BorderRadius.circular(12)),
+              color: const Color(0xff111e34),
+              borderRadius: BorderRadius.circular(12)),
           padding: const EdgeInsets.all(14),
           child: SingleChildScrollView(
             primary: false,
@@ -260,8 +344,7 @@ class _ActivityState extends State<Activity> {
           Icon(icon, color: _muted, size: 28),
           const SizedBox(height: 10),
           Text(message,
-              textAlign: TextAlign.center,
-              style: const TextStyle(color: _muted)),
+              textAlign: TextAlign.center, style: TextStyle(color: _muted)),
         ]),
       );
 }
