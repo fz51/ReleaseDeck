@@ -2,6 +2,7 @@
 
 import os
 from pathlib import Path
+import sys
 import tarfile
 import zipfile
 
@@ -47,4 +48,7 @@ def check_package(path):
 
 
 if __name__ == "__main__":
+    # Windows 构建机重定向输出时可能使用 cp1252，统一为 Actions 日志所需的 UTF-8。
+    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stderr.reconfigure(encoding="utf-8")
     check_package(Path(os.environ["ARTIFACT"]))
