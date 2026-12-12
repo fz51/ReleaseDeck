@@ -11,7 +11,7 @@ python3 -m unittest discover -s test -p 'test_*.py'
 
 ## 获取预览包
 
-在已启用 GitHub Actions 的仓库中，打开 **Actions → ReleaseDeck previews**，手动运行工作流或选择已完成的标签构建，在该次运行页面的 **Artifacts** 下载对应文件。预览包保留 14 天，过期后可重新运行。
+在已启用 GitHub Actions 的仓库中，打开 **Actions → ReleaseDeck previews**，手动运行工作流或选择已完成的标签构建，在该次运行页面的 **Artifacts** 下载对应文件。预览包保留 14 天，过期后可重新运行。手动执行时可选择单个平台补建，单平台任务只上传构建产物。
 
 [构建流程](../.github/workflows/preview.yml)对主分支和拉取请求只做验证。预览标签推送或手动运行通过验证后，五个平台独立构建，逐个检查归档和关键文件。Actions 下载的外层压缩包需先解压。工作流不连接业务服务器，也不读取正式签名凭据。
 
