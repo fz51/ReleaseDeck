@@ -215,6 +215,7 @@ jobs:
         shell: pwsh
         run: |
           $env:RELEASEDECK_WINDOWS_BUNDLE = (Resolve-Path build/windows/x64/runner/Release).Path
+          $env:RELEASEDECK_WINDOWS_ARCHIVE = (Resolve-Path $env:ARTIFACT).Path
           go -C tools/winupdate test -v -count=1 -timeout 4m ./...
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 

@@ -18,6 +18,68 @@ import (
 	"unsafe"
 )
 
+// 对本次生成的真实 ZIP 做独立文件事务验收。测试密钥只保留在本进程内。
+// 只处理测试目录副本，模拟启动结果，绝不调用进程启动或变更发布归档。
+func TestWindowsPackageStaging(t *testing.T) {
+	bundle := os.Getenv("RELEASEDECK_WINDOWS_BUNDLE")
+	if bundle == "" {
+		t.Skip("未提供 Windows 构建目录")
+	}
+	if os.Getenv("GITHUB_ACTIONS") != "true" || os.Getenv("RUNNER_ENVIRONMENT") != "github-hosted" ||
+		os.Getenv("RUNNER_OS") != "Windows" || !filepath.IsAbs(bundle) || len(filepath.VolumeName(bundle)) != 2 {
+		t.Fatal("只允许在 Windows 托管构建机验证发布包")
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	digest, err := treeDigest(bundle)
+	must(err)
+	root := fixtureRoot(t)
+	installed := filepath.Join(root, "试用 旧版")
+	must(os.CopyFS(installed, os.DirFS(bundle)))
+	must(os.WriteFile(filepath.Join(installed, "data", "flutter_assets", "NOTICES.Z"), []byte("old"), 0600))
+	old, err := treeDigest(installed)
+	must(err)
+	const name = "ReleaseDeck-windows-x64.zip"
+	pack := os.Getenv("RELEASEDECK_WINDOWS_ARCHIVE")
+	if !filepath.IsAbs(pack) || filepath.Base(pack) != name || len(filepath.VolumeName(pack)) != 2 {
+		t.Fatal("未提供本次 Windows 归档")
+	}
+	data, err := os.ReadFile(pack)
+	must(err)
+	archive := filepath.Join(root, name)
+	must(os.WriteFile(archive, data, 0600))
+	pub, private, err := ed25519.GenerateKey(rand.Reader)
+	must(err)
+	const tag = "v0.1.0-preview-4"
+	sig := ed25519.Sign(private, signingPayload(tag, int64(len(data)), sha256.Sum256(data)))
+	req := request{Executable: filepath.Join(installed, "ReleaseDeck.exe"), Package: archive,
+		Target: tag, Signature: base64.StdEncoding.EncodeToString(sig)}
+	tx, err := prepare(req, oldVersion, pub)
+	must(err)
+	defer tx.cleanup()
+	if !intact(tx.stage, digest) || old == digest {
+		t.Fatal("待安装目录与 Flutter 原始产物不符，或模拟旧版无变化")
+	}
+	// 首次模拟启动失败，验证备份恢复，再用全新的事务完成替换。
+	failure := fmt.Errorf("模拟首帧超时")
+	restarted := false
+	err = tx.apply(func(string, time.Duration) error { return failure }, func(string) error { restarted = true; return nil })
+	if err == nil || !restarted || !intact(installed, old) {
+		t.Fatal("未能恢复原有目录")
+	}
+	retry, err := prepare(req, oldVersion, pub)
+	must(err)
+	defer retry.cleanup()
+	must(retry.apply(func(string, time.Duration) error { return nil }, func(string) error { return failure }))
+	if !intact(installed, digest) || !intact(bundle, digest) || !intact(retry.backup, old) {
+		t.Fatal("替换后的内容、原始构建目录或旧版备份不一致")
+	}
+}
+
 // 仅在一次性托管 Windows 构建机上使用真实 Flutter 包。Windows 已知文件夹
 // 不一定遵循 APPDATA 等环境变量，不能在开发者的登录配置中运行此验收。
 func TestNativeWindowsUpdate(t *testing.T) {
@@ -54,7 +116,7 @@ func TestNativeWindowsUpdate(t *testing.T) {
 	check(ensureUser())
 
 	// 发布目录始终只读。测试归档与模拟旧版仅存在于随机临时目录。
-	root := t.TempDir()
+	root := fixtureRoot(t)
 	installed := filepath.Join(root, "更新 验收")
 	exe := filepath.Join(installed, "ReleaseDeck.exe")
 	sourceHash, err := treeDigest(bundle)

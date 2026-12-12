@@ -16,9 +16,24 @@ import (
 
 const oldVersion = "v0.1.0-preview-3"
 
+// Windows 的 TEMP 可以是 8.3 短路径。仅将测试夹具放在实际长路径下，
+// 不允许正式更新流程自动跟随链接或接受安装路径别名。
+func fixtureRoot(t *testing.T) string {
+	t.Helper()
+	raw := t.TempDir()
+	root, err := filepath.EvalSymlinks(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if root != raw {
+		t.Log("已将测试临时目录的别名转换为实际路径")
+	}
+	return root
+}
+
 func sample(t *testing.T) (request, ed25519.PublicKey, string) {
 	t.Helper()
-	root := t.TempDir()
+	root := fixtureRoot(t)
 	install := filepath.Join(root, "发版台 旧版")
 	settings := filepath.Join(root, "user", "shared_preferences.json")
 	if err := os.MkdirAll(filepath.Dir(settings), 0700); err != nil {
@@ -51,6 +66,12 @@ func sample(t *testing.T) (request, ed25519.PublicKey, string) {
 	path := filepath.Join(root, "ReleaseDeck-windows-x64.zip")
 	if err := os.WriteFile(path, b.Bytes(), 0600); err != nil {
 		t.Fatal(err)
+	}
+	if !regularPath(filepath.Join(install, "ReleaseDeck.exe")) || !regularPath(path) {
+		t.Fatal("临时安装路径或压缩包路径不符合正式更新流程的规范路径约束")
+	}
+	if _, err := treeDigest(install); err != nil {
+		t.Fatalf("模拟旧版目录检查失败: %v", err)
 	}
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -107,9 +128,18 @@ func TestUntrustedInputCannotInstall(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			want := errSignature
+			switch which {
+			case "downgrade":
+				want = errVersion
+			case "extra config":
+				want = errLayout
+			}
 			if tx, err := prepare(req, oldVersion, key); err == nil {
 				tx.cleanup()
 				t.Fatal("应拒绝")
+			} else if !errors.Is(err, want) {
+				t.Fatalf("拒绝原因不符，期望 %v，实际 %v", want, err)
 			}
 			requireContent(t, req.Executable, "v3-ReleaseDeck.exe")
 			requireContent(t, settings, `{"project":"验收","sessionMinutes":2}`)
