@@ -122,12 +122,20 @@ class Target {
           utf8.encode(jsonEncode([project.name, stage.name, service.name])))
       .toString();
   String get caption => '${project.name} / ${stage.name} / ${service.name}';
+  (String, String, String) get destination =>
+      (identity, service.endpoint, service.root);
   Json command(String action,
-          {String expected = '', String version = '', String file = ''}) =>
+          {String expected = '',
+          String? expectedRevision,
+          String? lookupRequestId,
+          String version = '',
+          String file = ''}) =>
       {
         'action': action,
         'requestId': requestId(),
         'expected': expected,
+        if (expectedRevision != null) 'expectedRevision': expectedRevision,
+        if (lookupRequestId != null) 'lookupRequestId': lookupRequestId,
         'version': version,
         'file': file,
         'target': identity,

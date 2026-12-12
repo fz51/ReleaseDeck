@@ -138,6 +138,65 @@ class RunnerTest(unittest.TestCase):
         self.assertFalse(self.request(**self.upload(expected="v1"))["ok"])
         self.assertEqual(self.request()["current"], "v1")
 
+    def test_stale_rollback_rejected_after_current_and_previous_cycle(self):
+        self.deployed()
+        self.deployed(b"v2", "v2", "v1")
+        first = self.request()
+        stale = dict(expected="v2", version="v1",
+                     expectedRevision=first["history"][0]["requestId"])
+        self.assertTrue(self.rollback("v2")["ok"])
+        self.assertTrue(self.rollback("v1")["ok"])
+        current = self.request()
+        self.assertEqual((current["current"], current["previous"]), ("v2", "v1"))
+        rejected = self.request("rollback", requestId=uuid.uuid4().hex, **stale)
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertIn("重新确认", rejected["error"])
+        self.assertEqual(self.request()["history"], current["history"])
+        self.assertEqual((self.root / "current/app.jar").read_bytes(), b"v2")
+
+    def test_stale_deploy_rejected_after_failed_change_restores_current(self):
+        blank = self.request()
+        self.assertEqual(blank["revision"], "")
+        first = self.request(**self.upload(b"v1"), expectedRevision=blank["revision"])
+        self.assertTrue(first["ok"], first)
+
+        # 两台设备都确认了 v1。另一台先发布 v2，检查失败并恢复 v1。
+        stale = self.upload(b"v3", "v3", "v1")
+        with mock.patch.object(runner, "activate", side_effect=[ValueError("检查失败"), "files"]):
+            failed = self.request(**self.upload(b"v2", "v2", "v1"), expectedRevision=first["revision"])
+        self.assertFalse(failed["ok"])
+        self.assertTrue(failed["history"][0]["restored"])
+
+        rejected = self.request(**stale, expectedRevision=first["revision"])
+        self.assertFalse(rejected["ok"], rejected)
+        self.assertIn("重新确认", rejected["error"])
+        self.assertFalse((self.root / "releases/v3").exists())
+        self.assertEqual((self.root / "current/app.jar").read_bytes(), b"v1")
+
+        refreshed = self.request()
+        self.assertEqual(refreshed["history"], failed["history"])
+        self.assertNotEqual(refreshed["revision"], first["revision"])
+        fresh = self.request(**self.upload(b"v3", "v3", "v1"), expectedRevision=refreshed["revision"])
+        self.assertTrue(fresh["ok"], fresh)
+        self.assertEqual((fresh["current"], fresh["previous"]), ("v3", "v1"))
+        self.assertEqual((self.root / "current/app.jar").read_bytes(), b"v3")
+
+    def test_revision_guard_preserves_idempotent_replay_and_legacy_history(self):
+        legacy = self.upload()
+        self.assertTrue(self.request(**legacy)["ok"])
+        self.assertEqual(self.request()["revision"], legacy["requestId"])
+        fresh = self.upload(b"v2", "v2", "v1")
+        fresh["expectedRevision"] = legacy["requestId"]
+        completed = self.request(**fresh)
+        self.assertTrue(completed["ok"], completed)
+        self.assertEqual(completed["revision"], fresh["requestId"])
+        self.assertTrue(self.request(**fresh)["replayed"])
+        conflict = self.request(**dict(fresh, expectedRevision=""))
+        self.assertFalse(conflict["ok"])
+        self.assertIn("不同操作", conflict["error"])
+        self.assertTrue(self.request(**legacy)["replayed"])
+        self.assertEqual(len(self.request()["history"]), 2)
+
     def test_digest_and_unsafe_arguments(self):
         original = self.upload()
         for key, value in (("sha256", "0" * 64), ("sha256", ""), ("version", "../bad"),
@@ -213,12 +272,37 @@ class RunnerTest(unittest.TestCase):
 
     def test_interrupted_process_leaves_pending(self):
         self.deployed()
+        request = self.upload(b"v2", "v2", "v1")
         # BaseException 模拟强制退出，正常的异常处理与恢复逻辑不会运行。
         with mock.patch.object(runner, "activate", side_effect=KeyboardInterrupt), \
                 self.assertRaises(KeyboardInterrupt):
-            self.request(**self.upload(b"v2", "v2", "v1"))
-        self.assertTrue(self.request()["pending"])
+            self.request(**request)
+        result = self.request(lookupRequestId=request["requestId"])
+        self.assertTrue(result["pending"])
+        self.assertEqual(result["pendingRequestId"], request["requestId"])
+        self.assertNotIn("queriedChange", result)
         self.assertFalse(self.rollback("v1")["ok"])
+
+    def test_reconnect_checks_exact_request_beyond_recent_history(self):
+        first = self.upload()
+        self.assertTrue(self.request(**first)["ok"])
+        failed = self.upload(b"bad", "bad", "v1")
+        with mock.patch.object(runner, "activate", side_effect=[ValueError("检查失败"), "files"]):
+            self.assertFalse(self.request(**failed)["ok"])
+        # 后续操作已挤出手机的最近 50 条记录，重连仍须能按原请求核对。
+        for i in range(2, 52):
+            self.deployed(b"ok", f"v{i}", f"v{i-1}")
+        result = self.request(lookupRequestId=first["requestId"])
+        self.assertEqual(len(result["history"]), 50)
+        self.assertEqual(result["current"], "v51")
+        self.assertEqual(result["queriedChange"], {
+            "requestId": first["requestId"], "ok": True, "action": "deploy", "version": "v1"})
+        logs = self.request("logs", lookupRequestId=failed["requestId"])
+        self.assertFalse(logs["queriedChange"]["ok"])
+        self.assertEqual(logs["queriedChange"]["version"], "bad")
+        self.assertNotIn("queriedChange", self.request(lookupRequestId=uuid.uuid4().hex))
+        self.assertFalse(self.request(target="另一环境", lookupRequestId=first["requestId"])["ok"])
+        self.assertEqual(self.request()["history"], result["history"])
 
     def test_final_save_failure_never_reports_uncommitted_version(self):
         self.deployed()

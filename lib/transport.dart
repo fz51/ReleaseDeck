@@ -29,6 +29,7 @@ class SshTransport {
     String? localPath,
     String? expectedSha256,
     void Function(double)? progress,
+    void Function()? onDispatch,
   }) async {
     // 防止确认指纹或传输期间，调用方修改参数导致发布到另一目标。
     final payload = Map<String, dynamic>.of(request)
@@ -143,7 +144,7 @@ class SshTransport {
             payload['sha256'] = digest;
           }
           // 健康检查失败后远端还会尝试恢复旧版本，等待时间须覆盖整个流程。
-          return _execute(connected, source, payload)
+          return _execute(connected, source, payload, onDispatch)
               .timeout(const Duration(minutes: 4));
         }
 
@@ -276,8 +277,8 @@ class SshTransport {
     return digest.toString();
   }
 
-  static Future<Map<String, dynamic>> _execute(
-      SSHClient client, String source, Map<String, dynamic> payload) async {
+  static Future<Map<String, dynamic>> _execute(SSHClient client, String source,
+      Map<String, dynamic> payload, void Function()? onDispatch) async {
     // 命令只包含内置脚本。压缩以减小 SSH 请求，所有业务参数走标准输入，
     // 即使路径含空格、引号或换行，也不参与远端 shell 解析。
     final script = base64Encode(zlib.encode(utf8.encode(source)));
@@ -287,6 +288,8 @@ class SshTransport {
         .timeout(_ioTimeout);
     try {
       final output = BytesBuilder(copy: false);
+      // 到此才开始提交操作。指纹、认证和制品校验失败时无需追查远端记录。
+      onDispatch?.call();
       await Future.wait<void>([
         session.done,
         session.stderr.drain<void>(),

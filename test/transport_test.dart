@@ -19,6 +19,7 @@ void main() {
     'file': 'app.jar',
     'requestId': id,
     'expected': '',
+    'expectedRevision': '',
   };
 
   // 参数不合法时必须在打开网络连接前失败。
@@ -143,6 +144,7 @@ void main() {
         String? key,
         String? digest,
         String? password,
+        void Function()? onDispatch,
         void Function(double)? progress}) {
       return transport.run(
         host: '127.0.0.1',
@@ -154,6 +156,7 @@ void main() {
         request: {'root': "~/服务 'demo'", 'target': '订单/测试/api', ...data},
         localPath: data['action'] == 'deploy' ? artifact.path : null,
         expectedSha256: digest,
+        onDispatch: onDispatch,
         progress: progress,
       );
     }
@@ -174,7 +177,8 @@ void main() {
     final bytes = List<int>.generate(600000, (i) => i % 256);
     await artifact.writeAsBytes(bytes);
     await expectLater(
-        send(deploy, digest: '0' * 64), throwsA(isA<TransportFailure>()));
+        send(deploy, digest: '0' * 64, onDispatch: () => fail('校验失败时不得提交')),
+        throwsA(isA<TransportFailure>()));
     expect(await inbox.list().toList(), isEmpty);
     expect(await Directory("${home.path}/服务 'demo'").exists(), isFalse);
     // 同名上传由别的操作持有，排他打开失败时不能覆盖或清除它。
@@ -206,18 +210,61 @@ void main() {
       ...deploy,
       'requestId': '1' * 32,
       'version': 'v2',
-      'expected': 'v1'
+      'expected': 'v1',
+      'expectedRevision': result['revision'],
     };
     await artifact.writeAsString('second');
     expect((await send(second))['current'], 'v2');
     expect((await send({'action': 'logs'}))['logs'], contains('v2'));
+    final firstStatus = await send(status);
     final rollback = {
       'action': 'rollback',
       'requestId': '2' * 32,
-      'expected': 'v2'
+      'expected': 'v2',
+      'version': 'v1',
+      'expectedRevision': firstStatus['revision'],
     };
-    expect((await send(rollback))['current'], 'v1');
-    expect((await send({...rollback, 'requestId': '3' * 32}))['ok'], isFalse);
+    final rolledBack = await send(rollback);
+    expect(rolledBack['current'], 'v1');
+    expect((await send(rollback))['replayed'], isTrue);
+    final rolledForward = await send({
+      ...rollback,
+      'requestId': '3' * 32,
+      'expected': 'v1',
+      'version': 'v2',
+      'expectedRevision': rolledBack['revision'],
+    });
+    expect(rolledForward['current'], 'v2');
+    // 每次 send 都重新连接：状态绕回后仍不能提交断线前保存的确认。
+    final stale = await send({...rollback, 'requestId': '4' * 32});
+    expect(stale['ok'], isFalse);
+    expect(stale['error'], contains('重新确认'));
+    expect(stale['revision'], rolledForward['revision']);
+    expect(stale['history'], rolledForward['history']);
+    expect((await send(status))['current'], 'v2');
+
+    // 远端已切换但响应丢失：重新查询得到同一条记录，重放不可再次切换。
+    final lost = {
+      ...rollback,
+      'requestId': '5' * 32,
+      'expectedRevision': rolledForward['revision'],
+    };
+    var dispatched = false;
+    await expectLater(send(lost, onDispatch: () => dispatched = true),
+        throwsA(isA<TransportFailure>()));
+    expect(dispatched, isTrue);
+    final recovered =
+        await send({...status, 'lookupRequestId': lost['requestId']});
+    expect(recovered['current'], 'v1');
+    expect(recovered['revision'], lost['requestId']);
+    expect(recovered['queriedChange'], {
+      'requestId': lost['requestId'],
+      'action': 'rollback',
+      'version': 'v1',
+      'ok': true
+    });
+    expect((await send(lost))['replayed'], isTrue);
+    expect((await send(status))['history'], recovered['history']);
 
     // 强制远端在响应前断开，不能把中断当成执行成功。
     await expectLater(send({...status, 'requestId': '0' * 32}),

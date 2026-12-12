@@ -81,18 +81,21 @@ class _DashboardState extends State<Dashboard> {
       ? null
       : Target(project!, stage!, stage!.services[si]);
   Json? state;
-  String? failure, operation;
+  String? failure, operation, recovery;
   DateTime? refreshed;
   double? progress;
   bool get busy => operation != null;
   bool get ready =>
       state?['ok'] == true &&
+      state?['revision'] is String &&
       state?['pending'] != true &&
       state?['busy'] != true;
   String get current => state?['current'] ?? '';
   String get previous => state?['previous'] ?? '';
   final credentials = <String, Auth>{};
   final artifacts = <(String, String), Artifact>{};
+  // 同名服务可跨环境复用制品，断线核对却必须精确到目标、登录端点和目录。
+  final unconfirmed = <(String, String, String), String>{};
   Timer? expiry;
 
   @override
@@ -118,6 +121,7 @@ class _DashboardState extends State<Dashboard> {
       si = s;
       state = null;
       failure = null;
+      recovery = null;
       refreshed = null;
     });
   }
@@ -126,6 +130,15 @@ class _DashboardState extends State<Dashboard> {
     try {
       await widget.app.store.save(change);
       if (!mounted) return false;
+      // 保存成功后才丢弃已移除、改址或不再受信任的目标，其他环境仍可核对。
+      if (unconfirmed.isNotEmpty) {
+        final retained = change.targets
+            .where((t) =>
+                change.pins[t.service.pinKey] == deck.pins[t.service.pinKey])
+            .map((t) => t.destination)
+            .toSet();
+        unconfirmed.removeWhere((key, _) => !retained.contains(key));
+      }
       deck = change;
       return true;
     } catch (_) {
@@ -186,7 +199,9 @@ class _DashboardState extends State<Dashboard> {
           '移除已信任的指纹',
           '${s.address}\n${deck.pins[s.pinKey]}\n请先向管理员核实密钥变更。下次连接需重新验证。',
           '移除指纹')) return;
-      if (await save(deck.withPin(s.pinKey, null))) clearSession();
+      if (await save(deck.withPin(s.pinKey, null))) {
+        clearSession(keepOtherRequests: true);
+      }
       return;
     }
     final name = mode == 'project'
@@ -212,12 +227,13 @@ class _DashboardState extends State<Dashboard> {
     }
   }
 
-  void clearSession() {
+  void clearSession({bool keepOtherRequests = false}) {
     expiry?.cancel();
     credentials.clear();
     artifacts.clear();
+    if (!keepOtherRequests) unconfirmed.clear();
     select(pi, ei, si);
-    notify('已清除会话凭据和临时制品引用');
+    notify(keepOtherRequests ? '已移除主机指纹并清除会话凭据' : '已清除会话凭据、临时制品引用和待核对编号');
   }
 
   /// 每次请求重新建连，只有同一 SSH 端点可暂时复用认证材料。
@@ -225,16 +241,20 @@ class _DashboardState extends State<Dashboard> {
     if (busy || target == null) return;
     final t = target!, s = t.service;
     final key = (t.project.name, s.name);
+    final destination = t.destination;
     final mutate = action == 'deploy' || action == 'rollback';
+    final lookup = mutate ? null : unconfirmed[destination];
     if (mutate && !ready) return;
     final expected = current;
     final fallback = previous;
+    final expectedRevision = mutate ? state!['revision'] as String : null;
     setState(() {
       operation = '准备操作';
       progress = null;
     });
     var started = false;
     var keyChanged = false;
+    String? dispatched;
     try {
       Artifact? file;
       String version = '';
@@ -255,7 +275,14 @@ class _DashboardState extends State<Dashboard> {
       setState(() {
         operation = '连接 ${s.address}';
         failure = null;
+        recovery = null;
       });
+      final request = t.command(action,
+          expected: expected,
+          expectedRevision: expectedRevision,
+          lookupRequestId: lookup,
+          version: version,
+          file: file?.name ?? '');
       started = true;
       final result = await widget.app.transport.run(
           host: s.host,
@@ -263,8 +290,8 @@ class _DashboardState extends State<Dashboard> {
           user: s.user,
           password: auth.password,
           privateKey: auth.privateKey,
-          request: t.command(action,
-              expected: expected, version: version, file: file?.name ?? ''),
+          request: request,
+          onDispatch: mutate ? () => dispatched = request['requestId'] : null,
           localPath: file?.path,
           expectedSha256: file?.digest,
           verify: (fp) async {
@@ -303,6 +330,21 @@ class _DashboardState extends State<Dashboard> {
         state = result;
         refreshed = DateTime.now();
         failure = result['ok'] == true ? null : result['error'] ?? '远端未确认操作结果';
+        if (ready && lookup != null) {
+          final found = result['queriedChange'];
+          if (found is Json &&
+              found['requestId'] == lookup &&
+              found['ok'] is bool) {
+            final verb = found['action'] == 'rollback' ? '回退' : '发布';
+            final outcome = found['ok'] ? '成功' : '失败';
+            recovery = '断线前的$verb ${found["version"]} $outcome。当前版本以本次查询为准。';
+            unconfirmed.remove(destination);
+          } else {
+            recovery = '尚未查到断线前的请求，请核对发布历史或稍后刷新。\n请求编号  $lookup';
+          }
+        } else if (mutate && dispatched != null && result['ok'] == true) {
+          unconfirmed.remove(destination);
+        }
       });
       if (mutate && result['ok'] == true) {
         notify('${t.stage.name} · ${s.name} 已切换至 $version');
@@ -318,6 +360,10 @@ class _DashboardState extends State<Dashboard> {
       setState(() {
         state = null;
         refreshed = null;
+        if (dispatched != null) {
+          unconfirmed[destination] = dispatched!;
+          recovery = '重新查询将核对本次操作。\n请求编号  $dispatched';
+        }
         failure = keyChanged
             ? '服务器指纹已改变，连接已拒绝。请通过可信渠道核实主机身份。'
             : '${e is TransportFailure ? e.message : "未能获取远端结果，请检查 SSH 和 Python 3 环境。"}${mutate ? " 请先刷新状态，切勿重复提交。" : ""}';
@@ -395,7 +441,9 @@ class _DashboardState extends State<Dashboard> {
                                           if (drawer) Navigator.pop(context);
                                           select(i);
                                         }))))),
-                    if (credentials.isNotEmpty || artifacts.isNotEmpty)
+                    if (credentials.isNotEmpty ||
+                        artifacts.isNotEmpty ||
+                        unconfirmed.isNotEmpty)
                       TextButton.icon(
                           style: TextButton.styleFrom(
                               foregroundColor: Colors.white),
@@ -585,6 +633,14 @@ class _DashboardState extends State<Dashboard> {
             padding: const EdgeInsets.only(top: 14),
             child: SelectableText(failure!,
                 style: const TextStyle(color: Color(0xffb32932)))),
+      if (state?['pendingRequestId'] != null)
+        SelectableText('待核实请求  ${state!["pendingRequestId"]}',
+            style: const TextStyle(color: amber)),
+      if (recovery != null)
+        Padding(
+            padding: const EdgeInsets.only(top: 12),
+            child:
+                SelectableText(recovery!, style: const TextStyle(color: ink))),
       const SizedBox(height: 20),
       if (busy) ...[
         Text(operation!),

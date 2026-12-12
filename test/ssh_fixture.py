@@ -64,6 +64,10 @@ async def run_fixture(process):
         stderr=asyncio.subprocess.PIPE,
     )
     output, errors = await child.communicate(line.encode())
+    if request.get("requestId") == "5" * 32 and not json.loads(output).get("replayed"):
+        # 远端已执行并写入结果，仅丢弃首次响应；再次连接可核对同一条记录。
+        process.channel.get_connection().abort()
+        return
     process.stdout.write(output.decode())
     process.stderr.write(errors.decode())
     process.exit(child.returncode)

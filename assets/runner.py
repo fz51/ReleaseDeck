@@ -100,16 +100,40 @@ def inspect_root(root, target):
     return state
 
 
+def revision(state):
+    # 请求编号随每条持久化操作结果改变；版本号回到原值也不能复用旧确认。
+    return state["history"][0]["requestId"] if state["history"] else ""
+
+
 def snapshot(state, **extra):
     # 仅将近期记录发往手机。完整记录留在服务器用于去重和复盘。
     result = {"ok": True, "busy": False, "current": state["current"],
               "previous": state["previous"], "pending": bool(state["pending"]),
+              "revision": revision(state),
               "sha256": state["artifacts"].get(state["current"], ""),
               "previousSha256": state["artifacts"].get(state["previous"], ""),
               "history": state["history"][:50]}
     if state["pending"]:
         result["pendingVersion"] = state["pending"]["version"]
+        result["pendingRequestId"] = state["pending"]["requestId"]
     result.update(extra)
+    return result
+
+
+def read_snapshot(req, state):
+    result = snapshot(state)
+    if req["action"] == "logs":
+        result["logs"] = read_logs(req, state)
+    # 断线后只能按同一目标的原请求编号核对。其间可能已有其他设备操作，
+    # 查不到记录也不能由当前版本推断上次成功或失败。
+    lookup = field(req, "lookupRequestId")
+    if lookup:
+        require(re.fullmatch(TOKEN, lookup), "待核对的请求编号无效")
+        for item in state["history"]:
+            if item["requestId"] == lookup:
+                result["queriedChange"] = {
+                    key: item[key] for key in ("requestId", "action", "version", "ok")}
+                break
     return result
 
 
@@ -307,15 +331,25 @@ def change(req, root, state):
     rid = field(req, "requestId")
     require(re.fullmatch(TOKEN, rid), "请求编号无效")
     # 上传临时路径不参与请求签名。网络断线重传同一请求时复用原结果。
-    signature = hashlib.sha256(json.dumps(
-        {key: req.get(key) for key in ("action", "expected", "version", "sha256",
-                                       "file", "unit", "healthUrl")}, sort_keys=True).encode()).hexdigest()
+    signed = {key: req.get(key) for key in ("action", "expected", "version", "sha256",
+                                           "file", "unit", "healthUrl")}
+    if "expectedRevision" in req:
+        # 兼容旧客户端与旧历史记录；新客户端必须携带确认时读到的修订标识。
+        expected_revision = req["expectedRevision"]
+        require(isinstance(expected_revision, str)
+                and (expected_revision == "" or re.fullmatch(TOKEN, expected_revision)),
+                "发布状态修订标识无效，请刷新后重新确认")
+        signed["expectedRevision"] = expected_revision
+    signature = hashlib.sha256(json.dumps(signed, sort_keys=True).encode()).hexdigest()
     for old in state["history"]:
         if old["requestId"] == rid:
             require(old["signature"] == signature, "请求编号已用于不同操作")
             return snapshot(state, ok=old["ok"], error=old.get("error", ""), replayed=True)
     before = state["current"]
     require("expected" in req and req["expected"] == before, "当前版本已变化，请刷新后重新确认")
+    if "expectedRevision" in signed:
+        require(signed["expectedRevision"] == revision(state),
+                "发布记录已变化，请刷新后重新确认")
     binding = unit.removesuffix(".service")
     if before:
         require(binding == state["unit"], "systemd 单元与已有服务不一致，请核实目标")
@@ -410,8 +444,7 @@ def run(req):
             require(req.get("expected") == "", "未找到预期版本，请刷新")
             root.mkdir(parents=True, exist_ok=True)
         elif action in ("status", "logs"):
-            blank = initial_state(target)
-            return snapshot(blank, logs=read_logs(req, blank)) if action == "logs" else snapshot(blank)
+            return read_snapshot(req, initial_state(target))
         else:
             return snapshot(initial_state(target), ok=False, error="没有可回退的已验证版本")
     # 目录级 flock 同时覆盖首次认领和所有变更，进程退出后由操作系统释放。
@@ -432,14 +465,12 @@ def run(req):
             # 待核实时仍可排障，但查看日志不能把未知状态刷新为允许发布。
             logs = {"logs": read_logs(req, state)} if action == "logs" else {}
             return snapshot(state, ok=False, pending=True, error="变更中断或版本指向异常，请人工核实", **logs)
-        if action == "logs":
-            return snapshot(state, logs=read_logs(req, state))
         if writing:
             try:
                 return change(req, root, state)
             except Exception as exc:
                 return snapshot(state, ok=False, error=describe(exc))
-        return snapshot(state)
+        return read_snapshot(req, state)
     finally:
         os.close(fd)
 

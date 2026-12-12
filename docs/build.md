@@ -5,9 +5,13 @@
 ```sh
 flutter pub get
 flutter analyze
-flutter test
-python3 -m unittest discover -s test -p 'test_*.py'
+python3 -m venv build/transport-venv
+build/transport-venv/bin/python3 -m pip install 'asyncssh>=2.20,<3' 'bcrypt>=4,<6'
+RELEASEDECK_SSH_TEST_PYTHON=build/transport-venv/bin/python3 flutter test
+python3 -B -m unittest discover -s test -p 'test_*.py'
 ```
+
+在 macOS 或 Linux 上执行以上完整回归。单独运行 `flutter test` 且未设置 `RELEASEDECK_SSH_TEST_PYTHON` 时会跳过 SSH/SFTP 回环。回环服务只监听本机，使用临时凭据和目录，覆盖上传、回退、旧确认失效和远端已保存但响应丢失的情形。
 
 ## 获取预览包
 

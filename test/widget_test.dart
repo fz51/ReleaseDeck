@@ -20,6 +20,7 @@ const project = Project('商品', stages: [
 class TestTransport extends SshTransport {
   final List<Json> calls = [];
   String fingerprint = 'test-key';
+  Json Function(Json request)? respond;
   @override
   Future<Json> run(
       {required String host,
@@ -31,11 +32,15 @@ class TestTransport extends SshTransport {
       String? privateKey,
       String? localPath,
       String? expectedSha256,
+      void Function()? onDispatch,
       void Function(double)? progress}) async {
     if (!await verify(fingerprint)) throw const TransportFailure('拒绝未知指纹');
+    onDispatch?.call();
     calls.add(request);
+    if (respond != null) return respond!(request);
     return {
       'ok': true,
+      'revision': 'a' * 32,
       'current': request['action'] == 'rollback' ? 'v1' : 'v2',
       'previous': 'v1',
       'history': [],
@@ -115,6 +120,7 @@ void main() {
     final request = ssh.calls.last;
     expect(request['root'], prod.root);
     expect(request['expected'], 'v2');
+    expect(request['expectedRevision'], 'a' * 32);
     expect(request['version'], 'v1');
     expect(request['action'], 'rollback');
     ssh.fingerprint = 'different';
@@ -122,6 +128,94 @@ void main() {
     await tester.pumpAndSettle();
     expect(find.textContaining('指纹已改变', findRichText: true), findsOneWidget);
     expect(ssh.calls.length, 3);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('生产回退断线后只读核对原请求，切换环境不串用，下一次确认采用最新修订', (tester) async {
+    final ssh = TestTransport();
+    await setup(
+        tester,
+        const Size(390, 844),
+        const Deck(projects: [project]).withPin(prod.pinKey, ssh.fingerprint),
+        ssh);
+    Future<void> login() async {
+      await tap(tester, '连接并查看');
+      await tester.enterText(find.byType(TextField), 'test-password');
+      await tap(tester, '连接');
+    }
+
+    Future<void> rollback() async {
+      await tap(tester, '回退');
+      await tester.enterText(find.byType(TextFormField), '生产');
+      await tap(tester, '确认回退');
+    }
+
+    await tap(tester, '生产');
+    await login();
+    ssh.respond = (_) => throw const TransportFailure('响应丢失');
+    await rollback();
+    final lost = ssh.calls.last;
+    expect(find.textContaining('请先刷新状态', findRichText: true), findsOneWidget);
+    expect(find.textContaining(lost['requestId'], findRichText: true),
+        findsOneWidget);
+    expect(find.text('发布新版本'), findsNothing);
+    expect(find.text('回退'), findsNothing);
+    expect(find.text('重新查询'), findsOneWidget);
+
+    ssh.respond = null;
+    await tap(tester, '开发');
+    await login();
+    expect(ssh.calls.last['root'], dev.root);
+    expect(ssh.calls.last.containsKey('lookupRequestId'), isFalse);
+    expect(find.textContaining(lost['requestId'], findRichText: true),
+        findsNothing);
+
+    // 维护其他环境的配置时不能清掉生产环境仍待核对的请求。
+    await tester.tap(find.byTooltip('管理配置'));
+    await tester.pumpAndSettle();
+    await tap(tester, '移除当前服务');
+    await tap(tester, '从本机移除');
+    expect(find.text('为开发环境添加服务'), findsOneWidget);
+
+    await tap(tester, '生产');
+    // 另一台设备已再次切换，不能按当前版本推测断线前的结果。
+    final refreshed = {
+      'ok': true,
+      'current': 'v3',
+      'previous': 'v1',
+      'revision': 'b' * 32,
+      'history': [],
+    };
+    ssh.respond = (_) => refreshed;
+    await login();
+    expect(ssh.calls.last['lookupRequestId'], lost['requestId']);
+    expect(
+        find.textContaining('尚未查到断线前的请求', findRichText: true), findsOneWidget);
+    ssh.respond = (_) => {
+          ...refreshed,
+          'queriedChange': {
+            'requestId': lost['requestId'],
+            'action': 'rollback',
+            'version': 'v1',
+            'ok': true
+          },
+        };
+    await tester.tap(find.byTooltip('刷新状态'));
+    await tester.pumpAndSettle();
+    expect(ssh.calls.last['lookupRequestId'], lost['requestId']);
+    expect(find.textContaining('断线前的回退 v1 成功', findRichText: true),
+        findsOneWidget);
+    expect(ssh.calls.map((c) => c['action']),
+        ['status', 'rollback', 'status', 'status', 'status']);
+    ssh.respond = null;
+    await rollback();
+    final fresh = ssh.calls.last;
+    expect(fresh['root'], prod.root);
+    expect(fresh['requestId'], isNot(lost['requestId']));
+    expect(fresh.containsKey('lookupRequestId'), isFalse);
+    expect(fresh['expectedRevision'], 'b' * 32);
+    expect(fresh['expected'], 'v3');
+    expect(fresh['version'], 'v1');
     expect(tester.takeException(), isNull);
   });
 }
@@ -142,7 +236,7 @@ Future<DeckStore> setup(
 }
 
 Future<void> tap(WidgetTester tester, String text) async {
-  final item = ['灰度', '生产'].contains(text)
+  final item = ['开发', '灰度', '生产'].contains(text)
       ? find.widgetWithText(ChoiceChip, text)
       : find.text(text);
   await tester.ensureVisible(item);
