@@ -304,7 +304,10 @@ void main() {
     expect(tester.widget<PopScope>(find.byType(PopScope)).canPop, isFalse);
     store.pending.completeError(StateError('write failed'));
     await tester.pumpAndSettle();
-    expect(find.textContaining('保存失败'), findsOneWidget);
+    expect(find.textContaining('保存失败').hitTestable(), findsOneWidget);
+    await tester.ensureVisible(find.text('退出并安装'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('保存失败').hitTestable(), findsOneWidget);
     expect(
         tester
             .widget<FilledButton>(find.ancestor(

@@ -30,6 +30,7 @@ class _SettingsPageState extends State<SettingsPage> {
   Service? service;
   bool saving = false;
   String? error;
+  bool get busy => saving || widget.updates.installing;
 
   @override
   void initState() {
@@ -114,7 +115,8 @@ class _SettingsPageState extends State<SettingsPage> {
                 value: item,
                 child: Text(name(item), overflow: TextOverflow.ellipsis))
         ],
-        onChanged: items.isEmpty ? null : (v) => setState(() => change(v)));
+        onChanged:
+            busy || items.isEmpty ? null : (v) => setState(() => change(v)));
   }
 
   @override
@@ -131,6 +133,20 @@ class _SettingsPageState extends State<SettingsPage> {
                           saving || widget.updates.installing ? null : save,
                       child: Text(saving ? '保存中' : '保存设置')))
             ]),
+            bottomNavigationBar: error == null
+                ? null
+                : SafeArea(
+                    top: false,
+                    child: Semantics(
+                        liveRegion: true,
+                        child: ColoredBox(
+                            color: scheme.errorContainer,
+                            child: Padding(
+                                padding: const EdgeInsets.all(12),
+                                child: Text(error!,
+                                    textAlign: TextAlign.center,
+                                    style: TextStyle(
+                                        color: scheme.onErrorContainer)))))),
             body: SafeArea(
                 child: Center(
                     child: ConstrainedBox(
@@ -138,9 +154,6 @@ class _SettingsPageState extends State<SettingsPage> {
                         child: ListView(
                             padding: const EdgeInsets.fromLTRB(16, 20, 16, 40),
                             children: [
-                              if (error != null)
-                                Text(error!,
-                                    style: TextStyle(color: scheme.error)),
                               section(Icons.palette_outlined, '外观', [
                                 Wrap(spacing: 8, runSpacing: 6, children: [
                                   for (final (mode, icon, title) in const [
@@ -165,8 +178,10 @@ class _SettingsPageState extends State<SettingsPage> {
                                         avatar: Icon(icon, size: 17),
                                         label: Text(title),
                                         selected: theme == mode,
-                                        onSelected: (_) =>
-                                            setState(() => theme = mode))
+                                        onSelected: busy
+                                            ? null
+                                            : (_) =>
+                                                setState(() => theme = mode))
                                 ]),
                               ]),
                               section(Icons.space_dashboard_outlined, '启动时打开', [
@@ -209,8 +224,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                             child: Text(
                                                 n == 0 ? '每次连接都验证' : '$n 分钟'))
                                     ],
-                                    onChanged: (v) =>
-                                        setState(() => minutes = v!)),
+                                    onChanged: busy
+                                        ? null
+                                        : (v) => setState(() => minutes = v!)),
                                 const SizedBox(height: 12),
                                 const Text('口令和私钥只在内存中使用。更改时限后会清除当前凭据。'),
                               ]),
@@ -225,8 +241,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                     subtitle: const Text(
                                         '每天最多一次，仅向 GitHub 查询公开发行信息。不会自动安装。'),
                                     value: automatic,
-                                    onChanged: (v) =>
-                                        setState(() => automatic = v)),
+                                    onChanged: busy
+                                        ? null
+                                        : (v) => setState(() => automatic = v)),
                                 AnimatedBuilder(
                                     animation: widget.updates,
                                     builder: (context, _) {
