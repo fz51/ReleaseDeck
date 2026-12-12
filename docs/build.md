@@ -15,7 +15,7 @@ python3 -m unittest discover -s test -p 'test_*.py'
 
 [构建流程](../.github/workflows/preview.yml)对主分支和拉取请求只做验证。预览标签推送或手动运行通过验证后，五个平台独立构建，逐个检查归档和关键文件。Actions 下载的外层压缩包需先解压。工作流不连接业务服务器，也不读取正式签名凭据。
 
-推送匹配 `v*.*.*-preview.*` 的标签（例如 `v0.1.0-preview.1`）会自动创建 GitHub 预发布版。只有发布任务拥有仓库内容写权限。部分平台构建失败时，仍会发布成功并通过检查的 Android、Linux、Windows 或 macOS 包及 `SHA256SUMS`，iOS 模拟器包仅在 Actions 提供。若项目验证失败、流程被取消或没有可发布的包，则不发布。归档检查无法代替真机运行测试。
+推送匹配 `v*.*.*-preview.*` 的标签（例如 `v0.1.0-preview.1`）会自动创建 GitHub 预发布版。如首次启用流程时标签事件没有触发，可对包含该工作流的预览标签手动运行，已有发布不会被覆盖。只有发布任务拥有仓库内容写权限。部分平台构建失败时，仍会发布成功并通过检查的 Android、Linux、Windows 或 macOS 包及 `SHA256SUMS`，iOS 模拟器包仅在 Actions 提供。若项目验证失败、流程被取消或没有可发布的包，则不发布。归档检查无法代替真机运行测试。
 
 从预发布版下载文件后，可在 macOS 或 Linux 上执行 `shasum -a 256 文件名`，在 Windows 上执行 `Get-FileHash 文件名 -Algorithm SHA256`，与同次发布的 `SHA256SUMS` 对照。
 

@@ -138,7 +138,7 @@ jobs:
     # 独立平台失败时，保留其他已验证产物；验证失败和用户取消时禁止发布。
     if: >-
       always() && !cancelled() && needs.verify.result == 'success' &&
-      github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+      startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.')
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
