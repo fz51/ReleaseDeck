@@ -41,12 +41,16 @@ Map<String, dynamic> _release(String tag, {List? assets}) => {
     };
 
 class _Headers extends Fake implements HttpHeaders {
-  final Map<String, String> values;
+  final Map<String, Object> values;
   _Headers([this.values = const {}]);
   @override
   void set(String name, Object value, {bool preserveHeaderCase = false}) {}
   @override
-  String? value(String name) => values[name.toLowerCase()];
+  String? value(String name) {
+    final value = values[name.toLowerCase()];
+    if (value is List) throw HttpException('More than one value for $name');
+    return value as String?;
+  }
 }
 
 class _Response extends Stream<List<int>> implements HttpClientResponse {
@@ -55,11 +59,14 @@ class _Response extends Stream<List<int>> implements HttpClientResponse {
   final int statusCode, contentLength;
   @override
   final HttpHeaders headers;
+  @override
+  final HttpClientResponseCompressionState compressionState;
   _Response(this.chunks,
       {this.statusCode = 200,
       this.contentLength = -1,
+      this.compressionState = HttpClientResponseCompressionState.notCompressed,
       String? redirect,
-      Map<String, String> fields = const {}})
+      Map<String, Object> fields = const {}})
       : headers =
             _Headers({...fields, if (redirect != null) 'location': redirect});
   @override
@@ -137,6 +144,95 @@ void main() {
     expect(() => select(list, current: 'dev'), failure);
   });
 
+  test('预览序号必须为正整数，与Go签名及安装器版本契约一致', () {
+    for (final tag in ['v0.1.0-preview-0', 'v0.1.0-preview.0']) {
+      expect(() => select([_release(tag)]), failure);
+      expect(() => select([_release(_tag)], current: tag), failure);
+      expect(ReleaseUpdates.newerTag(tag, _old), isFalse);
+    }
+    expect(ReleaseUpdates.newerTag('v0.1.0-preview-402', 'v0.1.0-preview-401'),
+        isTrue);
+    expect(ReleaseUpdates.newerTag('v0.1.0-preview.401', 'v0.1.0-preview-401'),
+        isFalse);
+  });
+
+  test('最高同版标签或附件冲突与顺序无关，不拼包也不退到次高版本', () {
+    final binary = _asset(_windows, _bytes);
+    final sums = _asset('SHA256SUMS', _manifest);
+    final signature = _asset('$_windows.sig', List.filled(64, 1));
+    final valid = _release(_tag, assets: [binary, sums, signature]);
+    final repeated = _release(_tag, assets: [
+      signature,
+      sums,
+      {...binary, 'download_count': 99},
+    ]);
+    expect(select([valid, repeated], platform: 'windows').hasSignature, isTrue);
+    for (final conflict in [
+      _release('v0.1.0-preview.3'),
+      {...valid, 'id': 123},
+      _release(_tag, assets: [binary, sums]),
+      _release(_tag, assets: [signature]),
+      _release(_tag, assets: [
+        binary,
+        {...sums, 'id': 123},
+        signature
+      ]),
+      _release(_tag, assets: [
+        _asset(_windows, [1, 2, 3, 4, 5, 7]),
+        sums,
+        signature
+      ]),
+      _release(_tag,
+          assets: [binary, sums, _asset('$_windows.sig', List.filled(64, 2))]),
+    ]) {
+      final releases = [valid, _release(_old), conflict];
+      for (final order in [releases, releases.reversed.toList()]) {
+        expect(
+            () => select(order, platform: 'windows', current: 'v0.0.1'),
+            throwsA(isA<UpdateFailure>()
+                .having((e) => e.message, '原因', contains('冲突'))));
+        // 即使冲突出现在前面，也不应影响另一个更高且唯一的版本。
+        for (final higher in [
+          [_release('v0.1.0'), ...order],
+          [...order, _release('v0.1.0')],
+        ]) {
+          expect(select(higher, platform: 'windows').tag, 'v0.1.0');
+        }
+      }
+    }
+  });
+
+  test('版本等价或更旧时不可请求 Windows 签名和附件', () async {
+    final client = _Client([]);
+    final service =
+        ReleaseUpdates(platform: 'windows', clientFactory: () => client);
+    final release = _release(_tag);
+    release['assets'].add(_asset('$_windows.sig', List.filled(64, 1)));
+    for (final current in ['v0.1.0-preview.3', _tag, 'v0.1.0']) {
+      final info = select([release], current: current, platform: 'windows');
+      expect(info.available, isFalse);
+      expect(info.canDownload, isFalse);
+      expect(info.hasSignature, isFalse);
+      await expectLater(service.signature(info), failure);
+    }
+    expect(client.seen, isEmpty);
+  });
+
+  test('Windows下载上限为安装助手同样的128MiB，Linux保留512MiB上限', () {
+    final sums = _asset('SHA256SUMS', _manifest);
+    UpdateInfo sized(String name, int size, String platform) => select([
+          _release(_tag, assets: [
+            {..._asset(name, _bytes), 'size': size},
+            sums,
+          ])
+        ], platform: platform);
+    expect(sized(_windows, 128 * 1024 * 1024, 'windows').canDownload, isTrue);
+    expect(
+        sized(_windows, 128 * 1024 * 1024 + 1, 'windows').canDownload, isFalse);
+    expect(sized(_linux, 512 * 1024 * 1024, 'linux').canDownload, isTrue);
+    expect(sized(_linux, 512 * 1024 * 1024 + 1, 'linux').canDownload, isFalse);
+  });
+
   test('只选择同次发布的本机附件，禁止跨标签、重复、无清单、超限和损坏的元数据', () {
     final releases = [_release(_tag)];
     expect(select(releases).fileName, _linux);
@@ -211,6 +307,57 @@ void main() {
       expect(client.seen, hasLength(2));
     });
 
+    test('伪造远期时间最多暂停一个检查周期，重复限流头不会取消节流', () async {
+      client.responses.addAll([
+        _Response([],
+            statusCode: 503,
+            fields: {
+              'retry-after': ['2', '4']
+            }),
+        _Response([],
+            statusCode: 429,
+            fields: {
+              'retry-after': '999999999',
+              'x-ratelimit-remaining': '0',
+              'x-ratelimit-reset': '8640000000000',
+            }),
+        success,
+      ]);
+      Matcher deferred(bool expected) => throwsA(
+          isA<UpdateFailure>().having((e) => e.deferred, '本机等待', expected));
+      await expectLater(service.check(_old), deferred(false));
+      await expectLater(service.check(_old), deferred(true));
+      expect(client.seen, hasLength(1));
+      now = now.add(const Duration(minutes: 1));
+      await expectLater(service.check(_old), deferred(false));
+      now = now.add(const Duration(hours: 23));
+      await expectLater(service.check(_old), deferred(true));
+      expect(client.seen, hasLength(2));
+      now = now.add(const Duration(hours: 1));
+      expect((await service.check(_old)).available, isTrue);
+      expect(client.seen, hasLength(3));
+    });
+
+    test('分页乱序必须读完整，最高同版冲突、尾页失败和超长页均不可回退', () async {
+      _Response page(List records) =>
+          _Response([utf8.encode(jsonEncode(records))]);
+      final full = page([_release(_tag), ...List.filled(99, null)]);
+      client.responses.addAll([
+        full,
+        page([_release('v0.1.0-preview-10'), _release(_old)]),
+        full,
+        page([_release('v0.1.0-preview.3')]),
+        full,
+        _Response([], statusCode: 404),
+        page([_release(_tag), ...List.filled(100, null)]),
+      ]);
+      expect((await service.check(_old)).tag, 'v0.1.0-preview-10');
+      await expectLater(service.check(_old), errorWith('冲突'));
+      await expectLater(service.check(_old), errorWith('404'));
+      await expectLater(service.check(_old), errorWith('格式异常'));
+      expect(client.seen, hasLength(7));
+    });
+
     test('403 区分权限与额度耗尽，使用较晚的额度重置时间', () async {
       final reset =
           now.add(const Duration(minutes: 10)).millisecondsSinceEpoch ~/ 1000;
@@ -257,6 +404,46 @@ void main() {
         const SocketException('HTTP connection timed out after 12s')
       ]);
       await expectLater(service.check(_old), errorWith('超时'));
+      expect(client.seen, hasLength(4));
+    });
+
+    test('启动列表连接提前断开或 500 只重试一次，TLS、协议和格式错误不重试', () async {
+      client.responses.addAll([
+        const HttpException(
+            'Connection closed before full header was received'),
+        success,
+        _Response([], statusCode: 500),
+        const HttpException('Connection closed while receiving data'),
+        const HandshakeException('certificate error'),
+        const HttpException('Invalid HTTP response'),
+        _Response([utf8.encode('invalid json')]),
+        success,
+      ]);
+      expect((await service.check(_old)).tag, _tag);
+      expect(client.seen, hasLength(2));
+      await expectLater(service.check(_old), failure);
+      expect(client.seen, hasLength(4));
+      for (var total = 5; total <= 7; total++) {
+        await expectLater(service.check(_old), failure);
+        expect(client.seen, hasLength(total));
+      }
+      expect((await service.check(_old)).tag, _tag);
+    });
+
+    test('列表声明长度不符时不采信旧版，透明解压不能误判为缺页', () async {
+      final stale = utf8.encode(jsonEncode([_release(_old)]));
+      final fresh = utf8.encode(jsonEncode([_release(_tag)]));
+      client.responses.addAll([
+        _Response([stale], contentLength: stale.length + 10),
+        _Response([fresh],
+            contentLength: fresh.length ~/ 2,
+            compressionState: HttpClientResponseCompressionState.decompressed),
+        _Response([stale], contentLength: stale.length + 1),
+        _Response([stale], contentLength: stale.length + 1),
+      ]);
+      expect((await service.check(_old)).tag, _tag);
+      expect(client.seen, hasLength(2));
+      await expectLater(service.check(_old), errorWith('不完整'));
       expect(client.seen, hasLength(4));
     });
 
@@ -393,6 +580,19 @@ void main() {
       await folder.delete(recursive: true);
     });
 
+    void queueDownload() {
+      client.responses.addAll([
+        _Response([_manifest]),
+        _Response([_bytes])
+      ]);
+    }
+
+    File pending() {
+      final work = folder.listSync().whereType<Directory>().single;
+      if (!Platform.isWindows) expect(work.statSync().mode & 0x1ff, 0x1c0);
+      return File.fromUri(work.uri.resolve('download.part'));
+    }
+
     test('查询官方版本，受信跳转后分块下载，校验通过才交付', () async {
       client.responses.addAll([
         _Response([
@@ -478,6 +678,135 @@ void main() {
       expect(folder.listSync(), isEmpty);
     });
 
+    test('本地核心缺失时拒绝交付，不退回网络摘要；恢复后同一任务入口可重试', () async {
+      final info = select([_release(_tag)]);
+      final owner = Zone.current;
+      queueDownload();
+      await expectLater(
+          IOOverrides.runZoned(() => service.download(info, folder),
+              fseGetType: (path, follow) async {
+            if (path.endsWith(Platform.isWindows
+                ? 'ReleaseDeckCore.exe'
+                : 'ReleaseDeckCore')) {
+              return FileSystemEntityType.notFound;
+            }
+            return owner
+                .run(() => FileSystemEntity.type(path, followLinks: follow));
+          }),
+          throwsA(isA<UpdateFailure>().having((e) => e.message, '诊断',
+              allOf(contains('SHA-256'), contains('本地核心')))));
+      expect(folder.listSync(), isEmpty);
+      queueDownload();
+      final retry = await service.download(info, folder);
+      expect(retry.readAsBytesSync(), _bytes);
+      if (!Platform.isWindows) expect(retry.statSync().mode & 0x1ff, 0x180);
+    });
+
+    for (final timeout in [false, true]) {
+      test('Go 已启动后${timeout ? '总时限到期' : '取消'}，不交付且清理后可重试', () async {
+        final info = select([_release(_tag)]);
+        queueDownload();
+        late void Function() expire;
+        var interrupted = false;
+        final operation = runZoned(() => service.download(info, folder),
+            zoneSpecification: ZoneSpecification(
+                createTimer: (self, parent, zone, duration, callback) {
+          if (duration == const Duration(minutes: 15)) expire = callback;
+          // 桌面适配器在启动实际 Go 进程并接入流后才创建该定时器。
+          if (duration == const Duration(minutes: 5) && !interrupted) {
+            interrupted = true;
+            scheduleMicrotask(timeout ? expire : service.cancel);
+          }
+          return parent.createTimer(zone, duration, callback);
+        }));
+        await expectLater(
+            operation,
+            throwsA(isA<UpdateFailure>()
+                .having((e) => e.cancelled, '用户取消', !timeout)
+                .having(
+                    (e) => e.message, '诊断', contains(timeout ? '超时' : '取消'))));
+        expect(interrupted, isTrue);
+        expect(folder.listSync(), isEmpty);
+        queueDownload();
+        expect(
+            (await service.download(info, folder)).readAsBytesSync(), _bytes);
+      });
+    }
+
+    test('网络字节正确，落盘文件等长篡改、截断或追加都不能通过复核', () async {
+      final info = select([_release(_tag)]);
+      for (final replacement in [
+        _bytes.reversed.toList(),
+        [0],
+        [..._bytes, 0]
+      ]) {
+        queueDownload();
+        await expectLater(
+            service.download(info, folder, onProgress: (_, __) {
+              pending().writeAsBytesSync(replacement);
+            }),
+            throwsA(isA<UpdateFailure>()
+                .having((e) => e.message, '落盘校验', contains('SHA-256'))));
+        expect(folder.listSync(), isEmpty);
+      }
+    });
+
+    test('核心读完后等长改写，发布前仍检查文件身份', () async {
+      final owner = Zone.current;
+      var checked = 0;
+      queueDownload();
+      await expectLater(
+          IOOverrides.runZoned(
+              () => service.download(select([_release(_tag)]), folder),
+              fseGetType: (path, follow) => owner
+                  .run(() => FileSystemEntity.type(path, followLinks: follow)),
+              fseGetTypeSync: (path, follow) => owner.run(
+                  () => FileSystemEntity.typeSync(path, followLinks: follow)),
+              statSync: (path) => owner.run(() {
+                    if (path.endsWith('download.part') && ++checked == 2) {
+                      File(path)
+                        ..writeAsBytesSync(_bytes.reversed.toList())
+                        ..setLastModifiedSync(DateTime.utc(2020));
+                    }
+                    return FileStat.statSync(path);
+                  })),
+          throwsA(isA<UpdateFailure>()
+              .having((e) => e.message, '诊断', contains('更新包已变化'))));
+      expect(checked, 2);
+      expect(folder.listSync(), isEmpty);
+    });
+
+    test('拒绝目录链接和内容相同的暂存链接，最终目标链接也不能覆盖', () async {
+      final info = select([_release(_tag)]);
+      final other = await Directory.systemTemp.createTemp('rd-update-other-');
+      addTearDown(() => other.delete(recursive: true));
+      final victim = File.fromUri(other.uri.resolve('keep'))
+        ..writeAsBytesSync(_bytes);
+      final mode = victim.statSync().mode;
+      final link = Link.fromUri(other.uri.resolve('alias'))
+        ..createSync(folder.path);
+      await expectLater(
+          service.download(info, Directory('${link.path}/')), failure);
+      expect(client.seen, isEmpty);
+      queueDownload();
+      await expectLater(
+          service.download(info, folder, onProgress: (_, __) {
+            final part = pending()..deleteSync();
+            Link(part.path).createSync(victim.path);
+          }),
+          failure);
+      expect(folder.listSync(), isEmpty);
+      queueDownload();
+      await expectLater(
+          service.download(info, folder, onProgress: (_, __) {
+            Link(output.path).createSync(victim.path);
+          }),
+          failure);
+      expect(Link(output.path).targetSync(), victim.path);
+      expect(victim.statSync().mode, mode);
+      expect(victim.readAsBytesSync(), _bytes);
+    }, skip: Platform.isWindows);
+
     test('中断、下载时新建同名文件和已有文件均不覆盖', () async {
       final info = select([_release(_tag)]);
       client.responses.addAll([
@@ -505,6 +834,47 @@ void main() {
       expect(output.readAsStringSync(), 'original');
       expect(folder.listSync(), hasLength(1));
     });
+
+    test('暂存目录被调换后，不交付或递归删除替代目录的文件', () async {
+      final info = select([_release(_tag)]);
+      queueDownload();
+      late File foreign;
+      await expectLater(
+          service.download(info, folder, onProgress: (_, __) {
+            final work = pending().parent;
+            work.renameSync('${work.path}-moved');
+            work.createSync();
+            foreign = File.fromUri(work.uri.resolve('download.part'))
+              ..writeAsBytesSync(_bytes);
+            File.fromUri(work.uri.resolve('keep')).writeAsStringSync('keep');
+          }),
+          failure);
+      expect(output.existsSync(), isFalse);
+      expect(foreign.readAsBytesSync(), _bytes);
+      expect(
+          File.fromUri(foreign.parent.uri.resolve('keep')).readAsStringSync(),
+          'keep');
+    }, skip: Platform.isWindows);
+
+    test('Linux 原子链接失败且目标不可见时明确提示，绝不退回覆盖式保存', () async {
+      final owner = Zone.current;
+      final info = select([_release(_tag)]);
+      queueDownload();
+      // 让 Dart 看不到已有文件，实际系统调用仍会拒绝创建链接。
+      output.writeAsStringSync('original');
+      await expectLater(
+          IOOverrides.runZoned(() => service.download(info, folder),
+              fseGetType: (path, follow) => owner
+                  .run(() => FileSystemEntity.type(path, followLinks: follow)),
+              fseGetTypeSync: (path, follow) => path == output.path
+                  ? FileSystemEntityType.notFound
+                  : owner.run(() =>
+                      FileSystemEntity.typeSync(path, followLinks: follow))),
+          throwsA(isA<UpdateFailure>()
+              .having((e) => e.message, '目录提示', contains('硬链接'))));
+      expect(output.readAsStringSync(), 'original');
+      expect(folder.listSync(), hasLength(1));
+    }, skip: !Platform.isLinux);
   });
 
   if (Platform.environment['RELEASEDECK_LIVE_UPDATE_TEST'] == '1') {

@@ -1,6 +1,8 @@
-# ReleaseDeck 验收记录
+# ReleaseDeck 历史验收记录 · 243086a
 
-**已验证的代码基线为 `243086a`。** 隔离 Linux 上已跑通从空工作区到发版、故障恢复、日志和回退的路径。下表记录这次验收。本轮 Windows 更新助手的隔离测试单独列出，计划中的 `v0.1.0-preview-4` 仍待最终提交的五端复验与发布。构建结果见 [GitHub Actions](https://github.com/fz51/ReleaseDeck/actions/workflows/preview.yml)，可下载版本见 [GitHub Releases](https://github.com/fz51/ReleaseDeck/releases)。
+> 下文保留当时的验收结论。后续已发布 [preview-4](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-4)。此后的项目级开发与未满足项见[当前审查范围](project-release.md)。
+
+**已验证的代码基线为 `243086a`。** 隔离 Linux 上已跑通从空工作区到发版、故障恢复、日志和回退的路径。下表记录这次验收。当时的 Windows 更新助手隔离测试单独列出。构建结果见 [GitHub Actions](https://github.com/fz51/ReleaseDeck/actions/workflows/preview.yml)，可下载版本见 [GitHub Releases](https://github.com/fz51/ReleaseDeck/releases)。
 
 ## 基线和承诺
 

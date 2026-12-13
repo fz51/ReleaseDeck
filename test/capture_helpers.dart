@@ -9,7 +9,7 @@ import 'package:flutter_test/flutter_test.dart';
 const captureDirectory = 'build/workbench-captures';
 
 /// 仅在导出截图时通过 setUpAll(loadFonts) 加载本地字体。
-Future<void> loadFonts() async {
+Future<void> loadFonts({bool terminal = false}) async {
   final faces = [
     for (final weight in ['Regular', 'Bold'])
       ByteData.sublistView(
@@ -18,8 +18,15 @@ Future<void> loadFonts() async {
   // Flutter 测试默认用方块字。为应用实际使用的字体族提供本地字形。
   for (final family in ['Roboto', 'monospace']) {
     final loader = FontLoader(family);
-    for (final bytes in faces) {
-      loader.addFont(Future.value(bytes));
+    if (terminal && family == 'monospace') {
+      for (final weight in ['Regular', 'Bold']) {
+        final file = File('$captureDirectory/NotoSansMono-$weight.ttf');
+        loader.addFont(file.readAsBytes().then(ByteData.sublistView));
+      }
+    } else {
+      for (final bytes in faces) {
+        loader.addFont(Future.value(bytes));
+      }
     }
     await loader.load();
   }
@@ -29,16 +36,19 @@ Future<void> loadFonts() async {
 }
 
 /// 等待界面稳定后导出整屏 PNG。请将 key 设在包裹应用的 RepaintBoundary 上，
-/// 设备像素比设为 1。先等待网络操作完成，再在 tester.runAsync 外调用本函数。
+/// 按测试窗口的像素比记录物理尺寸，先等待网络完成，再在 tester.runAsync 外调用。
 Future<void> capture(WidgetTester tester, GlobalKey key, String name) async {
   await tester.pumpAndSettle();
   expect(tester.takeException(), isNull);
   final boundary =
       key.currentContext!.findRenderObject()! as RenderRepaintBoundary;
-  expect(boundary.size, tester.view.physicalSize);
+  final ratio = tester.view.devicePixelRatio;
+  final size = tester.view.physicalSize;
+  expect(boundary.size, size / ratio);
   await tester.runAsync(() async {
-    final image = await boundary.toImage();
+    final image = await boundary.toImage(pixelRatio: ratio);
     try {
+      expect(Size(image.width.toDouble(), image.height.toDouble()), size);
       final bytes = await image.toByteData(format: ui.ImageByteFormat.png);
       await File('$captureDirectory/$name.png')
           .writeAsBytes(Uint8List.sublistView(bytes!));

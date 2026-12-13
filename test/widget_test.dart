@@ -89,11 +89,43 @@ void main() {
       await tap(tester, '操作保护');
       await tap(tester, '创建');
       expect(find.text('为验收环境添加服务'), findsOneWidget);
-      final stages = store.load().projects.single.stages;
+      final created = store.load().projects.single;
+      expect(created.id, matches(RegExp(r'^[a-f0-9]{32}$')));
+      expect(created.id, isNot(const Project('电商').id));
+      expect(store.load().projects.single.id, created.id);
+      final stages = created.stages;
       expect(stages.map((v) => v.protected), [false, false, true, true, true]);
       expect(tester.takeException(), isNull);
     });
   }
+
+  testWidgets('从工作台进入同一 SSH 端点的生产实例，不自动连接或沿用发布认证', (t) async {
+    final ssh = TestTransport();
+    final deck =
+        const Deck(projects: [project]).withPin(prod.pinKey, ssh.fingerprint);
+    final store = await setup(t, const Size(1280, 800), deck, ssh);
+    await store.save(deck);
+    await tap(t, '生产');
+    await tap(t, '连接并查看');
+    await t.enterText(find.byType(TextField), 'only-for-workbench');
+    await tap(t, '连接');
+    expect(ssh.calls.single['root'], prod.root);
+    await t.tap(find.byTooltip('管理配置'));
+    await t.pumpAndSettle();
+    await tap(t, '打开此主机终端');
+    expect(find.text('商品 / 生产 / 站点'), findsOneWidget);
+    expect(find.textContaining(prod.root), findsOneWidget);
+    expect(find.textContaining(dev.root), findsNothing);
+    expect(find.text('连接服务器'), findsOneWidget);
+    expect(find.text('only-for-workbench'), findsNothing);
+    await t.pageBack();
+    await t.pumpAndSettle();
+    expect(find.text('回退'), findsNothing);
+    await tap(t, '连接并查看');
+    expect(find.byType(TextField), findsOneWidget);
+    expect(ssh.calls, hasLength(1));
+    expect(t.takeException(), isNull);
+  });
 
   testWidgets('切换后强制重查，生产回退校验环境名、当前版本与目标版本', (tester) async {
     final ssh = TestTransport();

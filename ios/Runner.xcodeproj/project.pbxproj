@@ -147,6 +147,7 @@
 			buildConfigurationList = 97C147051CF9000F007C117D /* Build configuration list for PBXNativeTarget "Runner" */;
 			buildPhases = (
 				9740EEB61CF901F6004384FC /* Run Script */,
+				D33C0A7E1234FF7700000001 /* Build ReleaseDeck Go core */,
 				97C146EA1CF9000F007C117D /* Sources */,
 				97C146EB1CF9000F007C117D /* Frameworks */,
 				97C146EC1CF9000F007C117D /* Resources */,
@@ -223,6 +224,24 @@
 /* End PBXResourcesBuildPhase section */
 
 /* Begin PBXShellScriptBuildPhase section */
+		D33C0A7E1234FF7700000001 /* Build ReleaseDeck Go core */ = {
+			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
+			buildActionMask = 2147483647;
+			files = (
+			);
+			inputPaths = (
+				"$(SRCROOT)/../scripts/build_apple_core.sh",
+				"$(SRCROOT)/../core",
+			);
+			name = "Build ReleaseDeck Go core";
+			outputPaths = (
+				"$(DERIVED_FILE_DIR)/libReleaseDeckCore.a",
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+			shellPath = /bin/bash;
+			shellScript = "/bin/bash \"$SRCROOT/../scripts/build_apple_core.sh\"\n";
+		};
 		3B06AD1E1E4923F5004D2608 /* Thin Binary */ = {
 			isa = PBXShellScriptBuildPhase;
 			alwaysOutOfDate = 1;
@@ -363,6 +382,13 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_RDHandle",
+					"-Wl,-u,_RDTransform",
+					"\"$(DERIVED_FILE_DIR)/libReleaseDeckCore.a\"",
+				);
+				STRIP_STYLE = "non-global";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -541,6 +567,13 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_RDHandle",
+					"-Wl,-u,_RDTransform",
+					"\"$(DERIVED_FILE_DIR)/libReleaseDeckCore.a\"",
+				);
+				STRIP_STYLE = "non-global";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",
@@ -563,6 +596,13 @@
 				CURRENT_PROJECT_VERSION = "$(FLUTTER_BUILD_NUMBER)";
 				ENABLE_BITCODE = NO;
 				INFOPLIST_FILE = Runner/Info.plist;
+				OTHER_LDFLAGS = (
+					"$(inherited)",
+					"-Wl,-u,_RDHandle",
+					"-Wl,-u,_RDTransform",
+					"\"$(DERIVED_FILE_DIR)/libReleaseDeckCore.a\"",
+				);
+				STRIP_STYLE = "non-global";
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/Frameworks",

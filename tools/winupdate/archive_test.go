@@ -56,7 +56,7 @@ func archiveEntries(t *testing.T, entries []archiveTestEntry) []byte {
 func rejectArchive(t *testing.T, data []byte) {
 	t.Helper()
 	dest := t.TempDir()
-	if err := unpack(bytes.NewReader(data), int64(len(data)), dest); err == nil {
+	if err := unpack(bytes.NewReader(data), int64(len(data)), dest, make(treeManifest)); err == nil {
 		t.Fatal("accepted unsafe archive")
 	}
 	entries, err := os.ReadDir(dest)
@@ -74,7 +74,7 @@ func TestUnpackCurrentWindowsLayout(t *testing.T) {
 		archiveTestEntry{name: "data/flutter_assets/fonts/MaterialIcons-Regular.otf", data: []byte("font")},
 		archiveTestEntry{name: "data/flutter_assets/shaders/ink_sparkle.frag", data: []byte("shader"), method: zip.Deflate})
 	dest := t.TempDir()
-	if err := unpack(bytes.NewReader(data), int64(len(data)), dest); err != nil {
+	if err := unpack(bytes.NewReader(data), int64(len(data)), dest, make(treeManifest)); err != nil {
 		t.Fatal(err)
 	}
 	for _, name := range zipRequiredFiles {
@@ -173,10 +173,10 @@ func TestUnpackRejectsBombsAndTooManyEntries(t *testing.T) {
 	}
 	rejectArchive(t, archiveEntries(t, entries))
 	data := archiveFixture(t)
-	if err := unpack(bytes.NewReader(data), zipMaxArchiveBytes+1, t.TempDir()); err == nil {
+	if err := unpack(bytes.NewReader(data), zipMaxArchiveBytes+1, t.TempDir(), make(treeManifest)); err == nil {
 		t.Fatal("accepted oversized input")
 	}
-	if err := unpack(nil, 1, t.TempDir()); err == nil {
+	if err := unpack(nil, 1, t.TempDir(), make(treeManifest)); err == nil {
 		t.Fatal("accepted nil input")
 	}
 }
@@ -188,7 +188,7 @@ func TestUnpackRefusesExistingAndLinkedDestinations(t *testing.T) {
 	if err := os.WriteFile(marker, []byte("keep"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := unpack(bytes.NewReader(data), int64(len(data)), dest); err == nil {
+	if err := unpack(bytes.NewReader(data), int64(len(data)), dest, make(treeManifest)); err == nil {
 		t.Fatal("accepted nonempty destination")
 	}
 	content, err := os.ReadFile(marker)
@@ -202,14 +202,14 @@ func TestUnpackRefusesExistingAndLinkedDestinations(t *testing.T) {
 		if err := os.Symlink(outside, link); err != nil {
 			t.Skipf("symlink privilege unavailable: %v", err)
 		}
-		if err := unpack(bytes.NewReader(data), int64(len(data)), link); err == nil {
+		if err := unpack(bytes.NewReader(data), int64(len(data)), link, make(treeManifest)); err == nil {
 			t.Fatal("accepted linked destination")
 		}
 		child := filepath.Join(outside, "child")
 		if err := os.Mkdir(child, 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := unpack(bytes.NewReader(data), int64(len(data)), filepath.Join(link, "child")); err == nil {
+		if err := unpack(bytes.NewReader(data), int64(len(data)), filepath.Join(link, "child"), make(treeManifest)); err == nil {
 			t.Fatal("accepted linked parent")
 		}
 		if entries, err := os.ReadDir(child); err != nil || len(entries) != 0 {
@@ -269,7 +269,7 @@ func TestUnpackAlwaysVerifiesCRCIncludingZeroHeader(t *testing.T) {
 	rejectArchive(t, buffer.Bytes())
 	// 空的非关键素材有合法零 CRC，不应把 CRC=0 一概当成非法。
 	valid := archiveFixture(t, archiveTestEntry{name: "data/empty"})
-	if err := unpack(bytes.NewReader(valid), int64(len(valid)), t.TempDir()); err != nil {
+	if err := unpack(bytes.NewReader(valid), int64(len(valid)), t.TempDir(), make(treeManifest)); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -308,5 +308,9 @@ func TestZIPDirectoryRejectsWindowsReparseAttributes(t *testing.T) {
 	}
 	if zipPlainDirectory(archiveReparseInfo{info}) {
 		t.Fatal("accepted directory with reparse attributes")
+	}
+	file, err := os.Stat("archive_test.go")
+	if err != nil || !plainEntry(file, 0) || plainEntry(archiveReparseInfo{file}, 0) {
+		t.Fatal("failed to distinguish ordinary and reparse files")
 	}
 }

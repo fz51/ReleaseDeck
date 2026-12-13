@@ -77,6 +77,34 @@ target_link_libraries(${BINARY_NAME} PRIVATE PkgConfig::GTK)
 # Run the Flutter tool portions of the build. This must not be removed.
 add_dependencies(${BINARY_NAME} flutter_assemble)
 
+# Let Go track the entire module (including added/removed files and embedded
+# inputs) using its build cache. Never fetch a toolchain or dependencies.
+if(DEFINED FLUTTER_TARGET_PLATFORM AND NOT FLUTTER_TARGET_PLATFORM STREQUAL "linux-x64")
+  message(FATAL_ERROR "ReleaseDeckCore requires a Linux x64 desktop target.")
+endif()
+set(DECK_CORE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../core")
+set(DECK_CORE_OUT "${CMAKE_CURRENT_BINARY_DIR}/core/$<CONFIG>")
+set(DECK_CORE_EXE "${DECK_CORE_OUT}/ReleaseDeckCore")
+set(DECK_GO "${CMAKE_COMMAND}" -E env
+  GOENV=off GOWORK=off GOTOOLCHAIN=local GOPROXY=off GOSUMDB=sum.golang.org GONOPROXY=none GOFLAGS=
+  CGO_ENABLED=0 GOOS=linux GOARCH=amd64 GOAMD64=v1 go)
+execute_process(COMMAND ${DECK_GO} list -mod=vendor -f "{{.Name}}" ./cmd/deck-core
+  WORKING_DIRECTORY "${DECK_CORE_DIR}" RESULT_VARIABLE DECK_GO_RESULT
+  OUTPUT_VARIABLE DECK_GO_PACKAGE OUTPUT_STRIP_TRAILING_WHITESPACE
+  ERROR_VARIABLE DECK_GO_ERROR TIMEOUT 30)
+if(NOT DECK_GO_RESULT STREQUAL "0" OR NOT DECK_GO_PACKAGE STREQUAL "main")
+  message(FATAL_ERROR "ReleaseDeckCore requires a local Go SDK on PATH matching core/go.mod and core/cmd/deck-core. ${DECK_GO_ERROR}")
+endif()
+add_custom_target(releasedeck_core ALL
+  COMMAND "${CMAKE_COMMAND}" -E make_directory "${DECK_CORE_OUT}"
+  COMMAND "${CMAKE_COMMAND}" -E remove -f "${DECK_CORE_EXE}"
+  COMMAND ${DECK_GO} build -buildmode=exe -trimpath -buildvcs=false -mod=vendor
+          -o "${DECK_CORE_EXE}" ./cmd/deck-core
+  WORKING_DIRECTORY "${DECK_CORE_DIR}"
+  COMMENT "Building ReleaseDeckCore for linux/amd64 with the local Go SDK"
+  VERBATIM)
+add_dependencies(${BINARY_NAME} releasedeck_core)
+
 # Only the install-generated bundle's copy of the executable will launch
 # correctly, since the resources must in the right relative locations. To avoid
 # people trying to run the unbundled copy, put it in a subdirectory instead of
@@ -109,6 +137,9 @@ set(INSTALL_BUNDLE_DATA_DIR "${CMAKE_INSTALL_PREFIX}/data")
 set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
 
 install(TARGETS ${BINARY_NAME} RUNTIME DESTINATION "${CMAKE_INSTALL_PREFIX}"
+  COMPONENT Runtime)
+
+install(PROGRAMS "${DECK_CORE_EXE}" DESTINATION "${CMAKE_INSTALL_PREFIX}"
   COMPONENT Runtime)
 
 # 与主程序一同安装图标，支持将整个 bundle 解压至自定义目录。

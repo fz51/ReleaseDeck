@@ -31,17 +31,46 @@ def elf(machine, snapshot=b""):
     return header.ljust(64, b"\0") + b"product " + snapshot + b" null-safety\0"
 
 
+def bridge_elf(machine, *, transform_info=0x12, transform_visibility=0, transform_section=1):
+    header = bytearray(elf(machine)[:64])
+    names = b"\0RDHandle\0RDTransform\0"
+    if machine == 40:
+        section = struct.Struct("<10I")
+        symbol = struct.Struct("<I8xBBH")
+        struct.pack_into("<I10xHH", header, 32, 64, section.size, 4)
+    else:
+        section = struct.Struct("<IIQQQQIIQQ")
+        symbol = struct.Struct("<IBBH16x")
+        struct.pack_into("<Q10xHH", header, 40, 64, section.size, 4)
+    # null, text, dynstr, dynsym
+    strings = len(header) + section.size * 4
+    table = strings + len(names)
+    sections = (bytes(section.size) + section.pack(0, 1, 6, 0, 0, 0, 0, 0, 1, 0)
+                + section.pack(0, 3, 2, 0, strings, len(names), 0, 0, 1, 0)
+                + section.pack(0, 11, 2, 0, table, symbol.size * 3, 2, 1, 4, symbol.size))
+    symbols = (bytes(symbol.size) + symbol.pack(1, 0x12, 0, 1)
+               + symbol.pack(names.index(b"RDTransform"), transform_info, transform_visibility, transform_section))
+    return bytes(header) + sections + names + symbols
+
+
 def pe(dll=False):
     return struct.pack("<2s58xI4sH16xHH", b"MZ", 64, b"PE\0\0", 0x8664,
                        0x2022 if dll else 0x22, 0x20b)
 
 
-def macho(cpus, kind, aot=False):
+def macho(cpus, kind, aot=False, bridge=False, transform_type=0x0f):
     slices = []
     for cpu in cpus:
         header = struct.pack("<IIII16x", 0xfeedfacf, cpu, 0, kind)
         if aot:
             header += b" x64 macos " if cpu == X64 else b" arm64 macos "
+        if kind == 2 or bridge:
+            names = b"\0_RDHandle\0_RDTransform\0"
+            symbols = (struct.pack("<IBBHQ", 1, 0x0f, 1, 0, 1)
+                       + struct.pack("<IBBHQ", names.index(b"_RDTransform"), transform_type, 1, 0, 2))
+            header = header[:16] + struct.pack("<II8x", 1, 24)
+            header += struct.pack("<IIIIII", 2, 24, 56, 2, 56 + len(symbols), len(names))
+            header += symbols + names
         slices.append(header)
     if len(cpus) == 1:
         return slices[0]
@@ -64,6 +93,7 @@ def assets(root):
 def linux():
     return {
         "bundle/releasedeck": elf(62),
+        "bundle/ReleaseDeckCore": elf(62),
         "bundle/lib/libapp.so": elf(62, b"x64 linux"),
         "bundle/lib/libflutter_linux_gtk.so": elf(62),
         "bundle/data/icudtl.dat": ICU,
@@ -75,6 +105,7 @@ def windows():
     return {
         "ReleaseDeck.exe": pe(),
         "ReleaseDeckUpdate.exe": pe(),
+        "ReleaseDeckCore.exe": pe(),
         "flutter_windows.dll": pe(dll=True),
         "data/app.so": elf(62, b"x64 windows"),
         "data/icudtl.dat": ICU,
@@ -92,6 +123,7 @@ def android():
                               ("x86_64", 62, b"x64")):
         files[f"lib/{abi}/libapp.so"] = elf(machine, cpu + b" android")
         files[f"lib/{abi}/libflutter.so"] = elf(machine)
+        files[f"lib/{abi}/libReleaseDeckCore.so"] = bridge_elf(machine)
     return files
 
 
@@ -190,6 +222,42 @@ class PackageTests(unittest.TestCase):
         self.reject(package.LINUX, {**linux(), "bundle/releasedeck": elf(183)}, "ELF")
         self.reject(package.LINUX, {**linux(), "bundle/releasedeck": "lib/libapp.so"}, "归档成员")
 
+    def test_go_core_must_be_in_every_platform_package(self):
+        self.reject(package.WINDOWS, {**windows(), "ReleaseDeckCore.DLL": pe(True)}, "核心测试库")
+        self.reject(package.LINUX, {**linux(), "bundle/lib/libReleaseDeckCore.so": bridge_elf(62)}, "核心测试库")
+        for platform, files, path in (
+                (package.LINUX, linux(), "bundle/ReleaseDeckCore"),
+                (package.WINDOWS, windows(), "ReleaseDeckCore.exe"),
+                (package.ANDROID, android(), "lib/arm64-v8a/libReleaseDeckCore.so")):
+            del files[path]
+            self.reject(platform, files, "缺少文件")
+        for platform, files, path in (
+                (package.MACOS, apple(), f"{MAC}/MacOS/ReleaseDeck"),
+                (package.IOS, apple(True), f"{IOS}/Runner"),
+                (package.ANDROID, android(), "lib/x86_64/libReleaseDeckCore.so"),
+                (package.ANDROID, android(), "lib/armeabi-v7a/libReleaseDeckCore.so"),
+                (package.ANDROID, android(), "lib/arm64-v8a/libReleaseDeckCore.so")):
+            for symbol in (b"RDHandle", b"RDTransform"):
+                with self.subTest(path=path, symbol=symbol):
+                    data = files[path].replace(symbol, b"X" * len(symbol), 1)
+                    self.reject(platform, {**files, path: data}, "Go 核心入口 .*" + symbol.decode())
+
+    def test_core_functions_must_be_defined_and_visible(self):
+        path = "lib/arm64-v8a/libReleaseDeckCore.so"
+        for data in (bridge_elf(183, transform_info=0x11), bridge_elf(183, transform_section=0),
+                     bridge_elf(183, transform_visibility=2)):
+            self.reject(package.ANDROID, {**android(), path: data}, "Go 核心入口 RDTransform")
+        self.reject(package.ANDROID, {**android(), path: bridge_elf(183)[:-1]}, "ELF")
+        # Undefined, private external, or local symbols cannot stand in for a public definition.
+        for kind in (0x01, 0x1f, 0x0e):
+            bad = macho((ARM64,), 2, transform_type=kind)
+            self.reject(package.IOS, {**apple(True), f"{IOS}/Runner": bad}, "Go 核心入口 _RDTransform")
+        # The first slice cannot borrow the second slice's string table.
+        bad = bytearray(macho((X64, ARM64), 2))
+        first, size = struct.unpack_from(">II", bad, 16)
+        struct.pack_into("<I", bad, first + 48, size + 88)
+        self.reject(package.MACOS, {**apple(), f"{MAC}/MacOS/ReleaseDeck": bytes(bad)}, "Mach-O")
+
     def test_android_abi_pairs_and_dex(self):
         files = android()
         self.reject(package.ANDROID, {**files, "classes.dex": b"stub"}, "dex")
@@ -231,7 +299,9 @@ class PackageTests(unittest.TestCase):
         files[f"{IOS}/Runner"] += b"@rpath/Runner.debug.dylib\0"
         self.reject(package.IOS, files, "Runner.debug.dylib")
         plugin = "file_picker.framework/file_picker"
-        files[f"{IOS}/Runner.debug.dylib"] = macho((ARM64,), 6) + f"@rpath/{plugin}\0".encode()
+        files[f"{IOS}/Runner.debug.dylib"] = macho((ARM64,), 6, bridge=True, transform_type=1)
+        self.reject(package.IOS, files, "Go 核心入口 _RDTransform")
+        files[f"{IOS}/Runner.debug.dylib"] = macho((ARM64,), 6, bridge=True) + f"@rpath/{plugin}\0".encode()
         self.reject(package.IOS, files, "file_picker")
         files[f"{IOS}/Frameworks/{plugin}"] = macho((ARM64,), 6)
         package.check_package(self.archive(package.IOS, files))

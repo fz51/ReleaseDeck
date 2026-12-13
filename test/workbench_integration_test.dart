@@ -86,7 +86,12 @@ void main() {
       final elapsed = Stopwatch()..start();
       while (finder.evaluate().isEmpty) {
         if (elapsed.elapsed > Duration(seconds: timeout)) {
-          fail('工作台未按时显示 $finder');
+          final summary = tester
+              .widgetList<WorkbenchSummary>(find.byType(WorkbenchSummary))
+              .firstOrNull;
+          fail(
+              '工作台未按时显示 $finder，步骤 ${summary?.operation}，异常 ${summary?.failed}，'
+              '版本 ${summary?.status?['current']}，弹窗 ${find.byType(AlertDialog).evaluate().length}');
         }
         await tester.runAsync(
             () => Future<void>.delayed(const Duration(milliseconds: 20)));
@@ -172,7 +177,8 @@ void main() {
           .load()
           .targets
           .singleWhere((t) => t.identity == selected.identity);
-      expect(saved.service.toJson(), data);
+      expect(saved.service.toJson(),
+          {...data, 'targetIdentity': selected.identity});
     }
 
     await addService(target);
@@ -214,10 +220,34 @@ void main() {
       expect(find.text(version), findsWidgets);
     }
 
+    Future<void> verifyReview(String version, {required bool reused}) async {
+      final zip = File('test/fixtures/site-$version.zip');
+      final digest = sha256.convert(zip.readAsBytesSync()).toString();
+      expect(
+          tester
+              .widget<SelectableText>(
+                  find.byKey(const ValueKey('deploy.review-sha256')))
+              .data,
+          digest);
+      expect(find.text('SHA-256  ·  ${zip.lengthSync()} 字节'), findsOneWidget);
+      expect(tester.widget<TextField>(find.byType(TextField)).readOnly, reused);
+      expect(find.textContaining(zip.absolute.path), findsNothing);
+      if (screenshot && version == 'v2') {
+        await tester.pumpAndSettle();
+        expect(
+            find.textContaining(trial.config['password'], findRichText: true),
+            findsNothing);
+        await capture(
+            tester, key, reused ? 'live-reuse-digest' : 'live-new-digest');
+      }
+    }
+
     for (final version in ['v1', 'v2']) {
       await tap('发布新版本');
       await waitFor(find.text('制品  site-$version.zip'));
+      await verifyReview(version, reused: false);
       await tester.enterText(find.byType(TextFormField), version);
+      await tester.pump(const Duration(milliseconds: 350));
       await tap('确认发布');
       await checkVersion(target, trial.dev, version);
     }
@@ -258,6 +288,7 @@ void main() {
     await tap('发布新版本');
     await tap('复用开发已发布的 v2');
     await waitFor(find.text('来自开发，将复核 SHA-256'));
+    await verifyReview('v2', reused: true);
     expect(tester.widget<TextField>(find.byType(TextField)).readOnly, isTrue);
     await tap('确认发布');
     await checkVersion(trial.testing, trial.stage, 'v2');

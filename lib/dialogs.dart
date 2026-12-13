@@ -2,7 +2,26 @@ import 'dart:io';
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'core_engine.dart';
 import 'deck.dart';
+import 'deployment_upload.dart';
+import 'direct_transfer.dart' show directMaxFiles, TransferFailure;
+import 'transport_failure.dart';
+
+// 直传多选与单个制品/私钥选择严格分离。替换一件时拒绝任何多值结果。
+Future<List<String>> pickMacTransferFiles({required bool single}) async {
+  const channel = MethodChannel('dev.releasedeck.app/files');
+  final paths =
+      await channel.invokeListMethod<String>('pickTransferFiles', !single);
+  if (paths == null || paths.isEmpty) return const [];
+  if ((single && paths.length != 1) ||
+      paths.length > directMaxFiles ||
+      paths.any((path) =>
+          path.isEmpty || !path.startsWith('/') || path.contains('\x00'))) {
+    throw const TransferFailure('选择结果无效或超出数量限制，请重新选择。');
+  }
+  return paths;
+}
 
 Future<bool> confirm(
         BuildContext context, String title, String body, String action) async =>
@@ -126,9 +145,34 @@ Future<Artifact?> selectArtifact(
   return Artifact(file.path!, file.name, '', '');
 }
 
+/// 新选制品在确认前固定内容。跨环境复用时只允许原始字节和原版本。
+final class DeploymentReview {
+  const DeploymentReview._(this.file, this.size, this.sha256);
+  final Artifact file;
+  final int size;
+  final String sha256;
+
+  static Future<DeploymentReview> inspect(Artifact file) async {
+    final local = File(file.path);
+    final before = await deploymentUploadSource(local);
+    final String digest;
+    try {
+      digest = await ReleaseCore.instance.digest(local, before.size);
+    } catch (_) {
+      throw const TransportFailure('无法核验制品，请检查文件是否变化或在设置中检测发布核心。');
+    }
+    await checkDeploymentSource(local, before);
+    if (file.digest != null && file.digest!.toLowerCase() != digest) {
+      throw const TransportFailure('制品与原环境发布时的 SHA-256 不一致，已停止复用。请重新选择文件。');
+    }
+    return DeploymentReview._(file, before.size, digest);
+  }
+}
+
 /// 保护环境不能只点两次按钮就通过。回退必须确认具体版本，不能动态选择远端最新一条。
 Future<String?> confirmChange(BuildContext context, Target target,
-    String current, String previous, Artifact? file) {
+    String current, String previous, DeploymentReview? review) {
+  final file = review?.file;
   final rollback = file == null;
   final form = GlobalKey<FormState>();
   var version = file?.version ?? previous;
@@ -140,7 +184,7 @@ Future<String?> confirmChange(BuildContext context, Target target,
               scrollable: true,
               title: Text('$verb到${target.stage.name}环境'),
               content: SizedBox(
-                  width: 420,
+                  width: rollback ? 420 : 548,
                   child: Form(
                       key: form,
                       child: Column(
@@ -162,6 +206,15 @@ Future<String?> confirmChange(BuildContext context, Target target,
                               Text('制品  ${file.name}'),
                               if (file.digest != null)
                                 Text('来自${file.stage}，将复核 SHA-256'),
+                              const SizedBox(height: 8),
+                              Text('SHA-256  ·  ${review!.size} 字节',
+                                  style: Theme.of(ctx).textTheme.labelMedium),
+                              SelectableText(review.sha256,
+                                  key: const ValueKey('deploy.review-sha256'),
+                                  style: const TextStyle(
+                                      fontFamily: 'monospace',
+                                      fontSize: 13,
+                                      height: 1.4)),
                               const SizedBox(height: 14),
                               TextFormField(
                                   initialValue: version,
@@ -180,13 +233,21 @@ Future<String?> confirmChange(BuildContext context, Target target,
                                 : s.unit.isEmpty
                                     ? '只校验文件，不重启服务或验证业务可用性。'
                                     : '仅检查 systemd 运行状态。'),
+                            if (s.verifyVersion)
+                              const Text(
+                                  '要求 X-Release-Version 与目标版本一致。首次成功启用后，旧客户端将无法管理该目录。'),
                             if (target.stage.protected) ...[
                               const SizedBox(height: 16),
                               TextFormField(
                                   decoration: InputDecoration(
-                                      labelText: '请输入「${target.stage.name}」确认'),
+                                      labelText:
+                                          '请输入「${target.stage.displayName}」确认'),
                                   validator: (v) =>
-                                      v == target.stage.name ? null : '环境名不一致'),
+                                      v == target.stage.displayName
+                                          ? null
+                                          : target.stage.site.isEmpty
+                                              ? '环境名不一致'
+                                              : '环境或现场名不一致'),
                             ]
                           ]))),
               actions: [

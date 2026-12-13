@@ -10,6 +10,33 @@ import 'package:flutter/services.dart';
 import 'preferences.dart';
 import 'updates.dart';
 
+enum InstallerStatus {
+  unsupported('退出安装仅支持 Windows x64。'),
+  development('当前构建没有有效的发行标签。请先手动安装官方发行版。'),
+  missing('缺少随包更新助手或文件为链接。请重新解压完整的官方安装包。'),
+  disabled('更新助手未配置可信更新公钥或版本标签无效。请手动更新。'),
+  mismatch('更新助手与当前版本不匹配。请从同一发行包完整解压应用和助手。'),
+  unavailable('无法确认更新助手状态。请检查安装目录权限，或重新解压官方安装包。'),
+  ready(null);
+
+  const InstallerStatus(this.problem);
+  final String? problem;
+
+  // --status 只返回一行固定响应。DISABLED 可能表示无内置公钥或标签无效，
+  // 不能从这个状态推断发布者身份，更不能当作对具体更新包的验签结果。
+  static InstallerStatus fromResponse(ProcessResult result, String tag) {
+    if (result.exitCode != 0 || result.stderr != '') return unavailable;
+    final line = result.stdout.toString().replaceFirst(RegExp(r'\r?\n$'), '');
+    if (line == 'DISABLED') return disabled;
+    if (!line.startsWith('CONFIGURED ')) return unavailable;
+    return tag.startsWith('v') &&
+            ReleaseUpdates.canCompare(tag) &&
+            line == 'CONFIGURED $tag'
+        ? ready
+        : mismatch;
+  }
+}
+
 /// 状态只经匿名管道交换。既不把安装路径写入日志，也不让应用配置提供可执行文件。
 class WindowsInstaller {
   const WindowsInstaller();
@@ -21,19 +48,23 @@ class WindowsInstaller {
       .uri
       .resolve('ReleaseDeckUpdate.exe'));
 
-  Future<bool> configured() async {
-    if (!supported || releaseTag.isEmpty) return false;
+  Future<bool> configured() async => await readiness() == InstallerStatus.ready;
+
+  Future<InstallerStatus> readiness() async {
+    if (!supported) return InstallerStatus.unsupported;
+    if (!releaseTag.startsWith('v') || !ReleaseUpdates.canCompare(releaseTag)) {
+      return InstallerStatus.development;
+    }
     try {
       final helper = _helper;
       if (await FileSystemEntity.type(helper.path, followLinks: false) !=
-          FileSystemEntityType.file) return false;
+          FileSystemEntityType.file) return InstallerStatus.missing;
       final result = await Process.run(helper.path, ['--status'],
               workingDirectory: helper.parent.path, runInShell: false)
           .timeout(const Duration(seconds: 8));
-      return result.exitCode == 0 &&
-          result.stdout.toString().trim() == 'CONFIGURED $releaseTag';
+      return InstallerStatus.fromResponse(result, releaseTag);
     } on Exception {
-      return false;
+      return InstallerStatus.unavailable;
     }
   }
 

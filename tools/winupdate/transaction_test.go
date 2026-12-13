@@ -89,6 +89,120 @@ func requireContent(t *testing.T, path, value string) {
 		t.Fatalf("%s 内容不符: %v", filepath.Base(path), err)
 	}
 }
+
+// 在读取第二项时修改已解包的第一项，稳定复现解包完成前暂存树被改动。
+// 源归档字节始终不变，无需并发计时或修改生产代码中的验证步骤。
+type duringExtraction struct {
+	*bytes.Reader
+	dir    string
+	change func()
+}
+
+func (r *duringExtraction) ReadAt(p []byte, offset int64) (int, error) {
+	if r.change != nil {
+		if _, err := os.Stat(filepath.Join(r.dir, "ReleaseDeckUpdate.exe")); err == nil {
+			r.change()
+			r.change = nil
+		}
+	}
+	return r.Reader.ReadAt(p, offset)
+}
+
+func TestStageChecksSignedBytesBeforeReady(t *testing.T) {
+	data := archiveFixture(t)
+	for _, kind := range []string{"same-length edit", "extra asset", "empty directory"} {
+		t.Run(kind, func(t *testing.T) {
+			dest := fixtureRoot(t)
+			src := &duringExtraction{Reader: bytes.NewReader(data), dir: dest}
+			src.change = func() {
+				assets := filepath.Join(dest, "data", "flutter_assets")
+				var err error
+				switch kind {
+				case "same-length edit":
+					err = os.WriteFile(filepath.Join(dest, "ReleaseDeck.exe"), []byte("changed:ReleaseDeck.exe"), 0600)
+				case "extra asset":
+					err = os.WriteFile(filepath.Join(assets, "added"), []byte("extra"), 0600)
+				case "empty directory":
+					err = os.Mkdir(filepath.Join(assets, "added"), 0700)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := stageSigned(src, int64(len(data)), dest); src.change != nil || !errors.Is(err, errChanged) {
+				t.Fatalf("解包期间的变更未被识别: %v", err)
+			}
+		})
+	}
+}
+
+func TestRefuseIncompleteBackupBeforeExit(t *testing.T) {
+	for _, name := range []string{"AssetManifest.bin", "FontManifest.json"} {
+		t.Run(name, func(t *testing.T) {
+			req, key, _ := sample(t)
+			path := filepath.Join(filepath.Dir(req.Executable), "data", "flutter_assets", name)
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			if tx, err := prepare(req, oldVersion, key); !errors.Is(err, errLayout) || tx != nil {
+				t.Fatalf("旧版缺失必需清单仍可安装: %v", err)
+			}
+			requireContent(t, req.Executable, "v3-ReleaseDeck.exe")
+		})
+	}
+}
+
+func TestFailedLaunchWithChangedBackupPreservesBothTrees(t *testing.T) {
+	req, key, settings := sample(t)
+	tx, err := prepare(req, oldVersion, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.cleanup()
+	failure := errors.New("模拟新版首帧前退出")
+	backupFile := filepath.Join(tx.backup, "data", "app.so")
+	err = tx.apply(func(string, time.Duration) error {
+		if err := os.WriteFile(backupFile, []byte("changed"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		return failure
+	}, func(string) error {
+		t.Fatal("不能启动已改动的备份")
+		return nil
+	})
+	tx.cleanup()
+	if !errors.Is(err, errChanged) || !errors.Is(err, failure) || !intact(tx.root, tx.newHash) {
+		t.Fatalf("旧版已损坏，不该再挪走安装路径中的候选目录: %v", err)
+	}
+	requireContent(t, backupFile, "changed")
+	requireContent(t, settings, `{"project":"验收","sessionMinutes":2}`)
+}
+
+func TestRejectRedirectedStageParentAfterExit(t *testing.T) {
+	req, key, _ := sample(t)
+	tx, err := prepare(req, oldVersion, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.cleanup()
+	moved := tx.work + "-moved"
+	if err := os.Rename(tx.work, moved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(moved, tx.work); err != nil {
+		t.Skipf("无创建链接权限: %v", err)
+	}
+	restarted := false
+	err = tx.apply(func(string, time.Duration) error {
+		t.Fatal("不能使用重定向的暂存目录")
+		return nil
+	}, func(string) error { restarted = true; return nil })
+	if !errors.Is(err, errChanged) || !restarted || tx.moved {
+		t.Fatalf("应保留并重新启动完整的旧版: %v", err)
+	}
+	requireContent(t, req.Executable, "v3-ReleaseDeck.exe")
+}
+
 func TestProductionKeyIsNotBootstrappedFromTest(t *testing.T) {
 	req, _, _ := sample(t)
 	if tx, err := prepare(req, oldVersion, pinnedKey()); err == nil {
@@ -207,5 +321,42 @@ func TestSignedReplacement(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestLegacyTreeCanUpgradeButCannotLoseSignedCore(t *testing.T) {
+	for _, tamper := range []bool{false, true} {
+		req, key, _ := sample(t)
+		program := filepath.Join(filepath.Dir(req.Executable), coreExecutable)
+		if err := os.Remove(program); err != nil {
+			t.Fatal(err)
+		}
+		tx, err := prepare(req, oldVersion, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer tx.cleanup()
+		if tamper {
+			if err := os.Remove(filepath.Join(tx.stage, coreExecutable)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		launched, restored := false, false
+		err = tx.apply(func(string, time.Duration) error {
+			launched = true
+			requireContent(t, program, "v4-"+coreExecutable)
+			return nil
+		}, func(string) error {
+			restored = true
+			requireContent(t, req.Executable, "v3-ReleaseDeck.exe")
+			return nil
+		})
+		if tamper {
+			if !errors.Is(err, errChanged) || launched || !restored {
+				t.Fatalf("缺少已签名后端的候选不应启动: %v", err)
+			}
+		} else if err != nil || !launched || restored || !intact(tx.backup, tx.oldHash) {
+			t.Fatalf("旧安装目录无法保留备份并升级: %v", err)
+		}
 	}
 }

@@ -6,7 +6,6 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"errors"
-	"fmt"
 	"io"
 	"io/fs"
 	"os"
@@ -31,7 +30,7 @@ type transaction struct {
 func fileDigest(path string) ([32]byte, error) {
 	var digest [32]byte
 	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Size() < 1 || info.Size() > maxInput {
+	if err != nil || !plainEntry(info, 0) || info.Size() < 1 || info.Size() > maxInput {
 		return digest, errLayout
 	}
 	f, err := os.Open(path)
@@ -39,6 +38,10 @@ func fileDigest(path string) ([32]byte, error) {
 		return digest, err
 	}
 	defer f.Close()
+	opened, err := f.Stat()
+	if err != nil || !plainEntry(opened, 0) || !os.SameFile(info, opened) {
+		return digest, errChanged
+	}
 	hash := sha256.New()
 	n, err := io.Copy(hash, io.LimitReader(f, maxInput+1))
 	if err != nil || n != info.Size() {
@@ -51,8 +54,11 @@ func fileDigest(path string) ([32]byte, error) {
 // 安装包只有程序和 Flutter 资源。用户配置一直由各平台偏好存储持有，绝不迁移或覆盖。
 func treeDigest(dir string) ([32]byte, error) {
 	var result [32]byte
-	required := map[string]bool{"ReleaseDeck.exe": true, "ReleaseDeckUpdate.exe": true, "flutter_windows.dll": true, "data/icudtl.dat": true, "data/app.so": true, "data/flutter_assets/assets/runner.py": true}
-	hash := sha256.New()
+	required := make(map[string]bool, len(zipRequiredFiles))
+	for _, name := range zipRequiredFiles {
+		required[name] = true
+	}
+	tree := make(treeManifest)
 	count := 0
 	err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -64,8 +70,15 @@ func treeDigest(dir string) ([32]byte, error) {
 		}
 		rel = filepath.ToSlash(rel)
 		if d.IsDir() {
+			info, e := d.Info()
+			if e != nil || !zipPlainDirectory(info) {
+				return errLayout
+			}
 			if rel != "." && rel != "data" && !strings.HasPrefix(rel, "data/flutter_assets/") && rel != "data/flutter_assets" {
 				return errLayout
+			}
+			if rel != "." {
+				tree[rel+"/"] = [sha256.Size]byte{}
 			}
 			return nil
 		}
@@ -73,25 +86,27 @@ func treeDigest(dir string) ([32]byte, error) {
 			return errLayout
 		}
 		count++
-		if count > 4096 {
+		if count > zipMaxEntries {
 			return errLayout
 		}
 		digest, e := fileDigest(path)
 		if e != nil {
 			return e
 		}
-		fmt.Fprintf(hash, "%d:%s:%x\n", len(rel), rel, digest)
+		tree[rel] = digest
 		delete(required, rel)
 		return nil
 	})
 	if err != nil {
 		return result, err
 	}
+	// 历史安装树没有独立 Go 后端，仍可作为恢复目录。新 ZIP 必须带后端；
+	// 解包与切换后的目录均须匹配包含该 EXE 的已签名完整摘要。
+	delete(required, coreExecutable)
 	if len(required) != 0 {
 		return result, errLayout
 	}
-	copy(result[:], hash.Sum(nil))
-	return result, nil
+	return tree.digest(), nil
 }
 
 func regularPath(path string) bool {
@@ -118,7 +133,7 @@ func prepare(req request, current string, key ed25519.PublicKey) (*transaction, 
 		return nil, errLayout
 	}
 	info, err := os.Lstat(req.Package)
-	if err != nil || !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxInput {
+	if err != nil || !plainEntry(info, 0) || info.Size() <= 0 || info.Size() > maxInput {
 		return nil, errLayout
 	}
 	// 同一份受限内存快照用于验签和解包，避免校验后重新打开下载路径。
@@ -144,16 +159,26 @@ func prepare(req request, current string, key ed25519.PublicKey) (*transaction, 
 	}
 	tx := &transaction{root: root, work: work, stage: filepath.Join(work, "candidate"), backup: filepath.Join(work, "previous"), oldHash: oldHash}
 	if err = os.Mkdir(tx.stage, 0700); err == nil {
-		err = unpack(bytes.NewReader(data), info.Size(), tx.stage)
-	}
-	if err == nil {
-		tx.newHash, err = treeDigest(tx.stage)
+		tx.newHash, err = stageSigned(bytes.NewReader(data), info.Size(), tx.stage)
 	}
 	if err != nil {
 		tx.cleanup()
 		return nil, err
 	}
 	return tx, nil
+}
+
+// READY 前核对一次，父进程退出后和切换到正式路径后仍使用同一个已签名基准。
+func stageSigned(src io.ReaderAt, size int64, dest string) ([32]byte, error) {
+	expected := make(treeManifest)
+	if err := unpack(src, size, dest, expected); err != nil {
+		return [32]byte{}, err
+	}
+	digest := expected.digest()
+	if !intact(dest, digest) {
+		return [32]byte{}, errChanged
+	}
+	return digest, nil
 }
 
 func (tx *transaction) cleanup() {
@@ -164,6 +189,9 @@ func (tx *transaction) cleanup() {
 }
 
 func intact(dir string, expected [32]byte) bool {
+	if !regularPath(dir) {
+		return false
+	}
 	actual, err := treeDigest(dir)
 	return err == nil && actual == expected
 }
@@ -211,6 +239,11 @@ func (tx *transaction) apply(launch func(string, time.Duration) error, restart f
 	}
 	if errors.Is(launchErr, errChildRunning) {
 		return launchErr
+	}
+	// 启动期间备份可能丢失或被改动。先确认能恢复，再腾出程序目录；
+	// restore 在重命名前还会复核，不能因恢复失败把可核验的候选也挪走。
+	if !intact(tx.backup, tx.oldHash) {
+		return errors.Join(launchErr, errChanged)
 	}
 	if err := os.Rename(tx.root, filepath.Join(tx.work, "failed")); err != nil {
 		return errors.Join(launchErr, err)
