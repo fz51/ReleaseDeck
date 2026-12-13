@@ -244,7 +244,9 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
                   selected: selected,
                   button: true,
                   child: Tooltip(
-                      message: '${tab.endpoint}  $state',
+                      message: tab.source == null
+                          ? '${tab.endpoint}  $state'
+                          : '${tab.source!.caption}\n${tab.endpoint}  $state',
                       child: InkWell(
                           key: ValueKey('sessions.select.${tab.id}'),
                           onTap: _active.connecting ? null : () => _switch(tab),

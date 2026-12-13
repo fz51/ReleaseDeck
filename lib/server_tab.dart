@@ -21,7 +21,12 @@ class ServerTab {
   VoidCallback? suspendInput;
   ServerTab(this.id, this.initial, {this.source});
   bool get live => connecting || connected || transferring;
-  String get caption => name.isEmpty ? '会话 $id' : name;
+  String get caption {
+    final host = name.isEmpty ? '会话 $id' : name;
+    final target = source;
+    // 同一账号可能承载多个环境。将环境、现场放在前面，长标签截断时仍能核对。
+    return target == null ? host : '${target.stage.displayName} · $host';
+  }
 }
 
 class ServerTabScope extends InheritedWidget {
