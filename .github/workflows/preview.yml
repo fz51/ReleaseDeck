@@ -1,21 +1,9 @@
-name: ReleaseDeck previews
+name: ReleaseDeck v0.1.0-preview.5
 
+# One release, one immutable checkout. Kept on release/preview.5 only.
 on:
-  workflow_dispatch:
-    inputs:
-      platform:
-        description: 选择需要重新构建的平台
-        type: choice
-        default: all
-        options: [all, android, linux, windows, macos, ios]
-      preview_number:
-        description: 可选，指定待验证的预览序号，留空标记为开发构建
-        type: string
-        required: false
-  pull_request:
   push:
-    branches: [main]
-    tags: ['v*.*.*-preview.*']
+    branches: ['release/preview.5']
 
 # 构建阶段只读源码，仅预发布任务可以创建 GitHub Release。
 permissions:
@@ -34,7 +22,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
-          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'verify/') && github.event.pull_request.head.sha || github.sha }}
+          ref: '92dfb83cb94b27aaf820c00c8a9a862e4f6f5a94'
       - name: 验证沙箱内 Mac 签名更新、退出安装、重启、保留设置及拒绝篡改
         run: python3 -B tools/mac_update_e2e.py
 
@@ -42,7 +30,7 @@ jobs:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
     env:
-      SOURCE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'verify/') && github.event.pull_request.head.sha || github.sha }}
+      SOURCE_REF: '92dfb83cb94b27aaf820c00c8a9a862e4f6f5a94'
     outputs:
       source_ref: ${{ steps.platforms.outputs.source_ref }}
       platforms: ${{ steps.platforms.outputs.matrix }}
@@ -53,6 +41,8 @@ jobs:
         with:
           persist-credentials: false
           ref: ${{ env.SOURCE_REF }}
+      - name: 核对已合并源码
+        run: test "$(git rev-parse HEAD)" = "$SOURCE_REF"
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -109,23 +99,15 @@ jobs:
       - name: 选择本次构建目标
         id: platforms
         env:
-          PLATFORM: ${{ inputs.platform || 'all' }}
-          PREVIEW_NUMBER: ${{ inputs.preview_number }}
+          PLATFORM: all
         run: |
           python3 - <<'PYTHON'
           import json, os, re
           from pathlib import Path
           version = re.search(r'^version: (\d+\.\d+\.\d+)\+\d+$', Path('pubspec.yaml').read_text(), re.M).group(1)
-          number = os.environ.get('PREVIEW_NUMBER', '')
-          tag = ''
-          if os.environ['GITHUB_REF_TYPE'] == 'tag':
-              tag = os.environ['GITHUB_REF_NAME']
-              if not re.fullmatch('v' + re.escape(version) + r'-preview[.-][1-9]\d{0,8}', tag):
-                  raise SystemExit('预览标签与应用版本不匹配')
-          elif number:
-              if not re.fullmatch(r'[1-9]\d{0,8}', number):
-                  raise SystemExit('预览序号需要 1–9 位正整数')
-              tag = f'v{version}-preview-{number}'
+          tag = 'v0.1.0-preview.5'
+          if not re.fullmatch('v' + re.escape(version) + r'-preview\.[1-9]\d{0,8}', tag):
+              raise SystemExit('预览标签与应用版本不匹配')
           targets = [
               ('android', 'ubuntu-22.04', 'ReleaseDeck-android-preview.apk'),
               ('linux', 'ubuntu-22.04', 'ReleaseDeck-linux-x64.tar.gz'),
@@ -146,11 +128,7 @@ jobs:
 
   preview:
     needs: verify
-    # 本仓库的 verify/ 验收分支通过 PR 跑五端，普通 PR 和 main 仍只验证。
-    if: >-
-      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') ||
-      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
-       startsWith(github.head_ref, 'verify/'))
+    if: github.event_name == 'push' && github.ref == 'refs/heads/release/preview.5' && github.repository == 'fz51/ReleaseDeck'
     strategy:
       fail-fast: false
       matrix:
@@ -331,11 +309,12 @@ jobs:
 
   prerelease:
     needs: [verify, preview, mac-update]
-    # 分支构建只保留附件。标签构建也必须等全部平台验证成功后才能公开发布。
+    # Never rebuild or publish from an unverified source, fork, or other ref.
     if: >-
       success() && needs.verify.result == 'success' && needs.preview.result == 'success' &&
-      startsWith(github.ref, 'refs/tags/v') && contains(github.ref_name, '-preview.') &&
-      (inputs.platform == 'all' || github.event_name == 'push')
+      needs.mac-update.result == 'success' && github.event_name == 'push' &&
+      github.repository == 'fz51/ReleaseDeck' && github.ref == 'refs/heads/release/preview.5' &&
+      needs.verify.outputs.source_ref == '92dfb83cb94b27aaf820c00c8a9a862e4f6f5a94' && needs.verify.outputs.app_tag == 'v0.1.0-preview.5'
     runs-on: ubuntu-22.04
     timeout-minutes: 15
     permissions:
@@ -362,7 +341,59 @@ jobs:
             exit 1
           fi
           sha256sum "${files[@]}" > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
-            --prerelease --title "ReleaseDeck $GITHUB_REF_NAME" \
-            --notes "仅供测试。附件包含本次通过结构检查的四端包，下载后请核对 SHA256SUMS。Android 使用临时调试签名，macOS 未公证，Windows 未做代码签名。iOS 模拟器包仅在 https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID 提供。安装说明见 docs/build.md。" \
-            "${files[@]}" SHA256SUMS
+          set -euo pipefail
+          tag='v0.1.0-preview.5'
+          source='92dfb83cb94b27aaf820c00c8a9a862e4f6f5a94'
+          repo="$GITHUB_REPOSITORY"
+          sha256sum --check SHA256SUMS
+          test "$(gh api "repos/$repo/commits/main" --jq .sha)" = "$source"
+          test "$(gh api "repos/$repo/commits/$GITHUB_SHA" --jq '.parents[0].sha')" = "$source"
+          prior=$(gh api --paginate "repos/$repo/releases?per_page=100" --jq '.[] | select(.tag_name == "v0.1.0-preview.5") | .id')
+          test -z "$prior"
+          # Only create a new tag. A conflict here must never become an update.
+          gh api --method POST "repos/$repo/git/refs" -f ref="refs/tags/$tag" -f sha="$source" --silent
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.sha')" = "$source"
+          cat > "$RUNNER_TEMP/release.md" <<'NOTES'
+          ## 下载与安装
+
+          从本页下方下载对应平台的文件，使用同页 SHA256SUMS 核对 SHA-256。首次升级请先保存本机配置并退出旧版。
+
+          - Windows x64 下载 `ReleaseDeck-windows-x64.zip`，解压到新目录并运行 ReleaseDeck.exe，保留随包文件。未做 Authenticode 签名。
+          - macOS 13+ 下载 `ReleaseDeck-macos.zip`。预览包未使用 Developer ID 公证，系统可能阻止打开。请勿关闭安全保护。
+          - Linux x64 下载 `ReleaseDeck-linux-x64.tar.gz`，解压并保留完整目录。
+          - Android 下载 `ReleaseDeck-android-preview.apk`。临时调试签名可能不同，不能保证覆盖安装。请勿为升级而卸载或清除数据。
+          - iOS 仅含模拟器构建，见下方构建记录，不能安装到 iPhone。
+
+          ## 此次更新
+
+          - 项目包固定服务、制品摘要与执行顺序，按实例预检和发版，失败时停止、核对、恢复或按实际变更回退。
+          - 工作台、远程连接、文件直传改用常驻标签。SSH 终端与 SFTP 会话切页保留，可在当前标签限时记住密码，支持主动清除。
+          - 设备间局域网直传，接收前确认，传输中查看进度、取消和复核文件。
+          - Mac 新增签名更新、正常退出安装和确认重启。隔离两版本实测通过。当前分发包尚无正式受信更新公钥，Mac 和 Windows 的自动替换保持关闭。
+
+          本版仅供隔离环境试用。尚未完成正式发行签名和生产环境验收。
+          NOTES
+          printf '\n[安装与验收](https://github.com/%s/blob/%s/docs/acceptance.md) · [项目与远程操作](https://github.com/%s/blob/%s/docs/project-release.md) · [五端构建与 iOS 模拟器包](https://github.com/%s/actions/runs/%s)\n\n构建提交 `%s`。Actions 附件需登录，保留 14 天。\n' "$repo" "$tag" "$repo" "$tag" "$repo" "$GITHUB_RUN_ID" "$source" >> "$RUNNER_TEMP/release.md"
+          gh release create "$tag" --repo "$repo" --verify-tag --draft --prerelease \
+            --title "ReleaseDeck $tag · 项目发版、远程连接和设备直传" \
+            --notes-file "$RUNNER_TEMP/release.md" "${files[@]}" SHA256SUMS
+          # Verify exactly the five new files before making this draft public.
+          gh api "repos/$repo/releases?per_page=100" --jq '.[] | select(.tag_name == "v0.1.0-preview.5")' > "$RUNNER_TEMP/assets.json"
+          python3 - "$RUNNER_TEMP/assets.json" "$tag" "${files[@]}" SHA256SUMS <<'PY'
+          import hashlib, json, pathlib, sys
+          info = json.loads(pathlib.Path(sys.argv[1]).read_text())
+          if not (info['draft'] and info['prerelease'] and info['tag_name'] == sys.argv[2]):
+              raise SystemExit("unexpected release identity")
+          assets = info['assets']
+          if sorted(a['name'] for a in assets) != sorted(sys.argv[3:]):
+              raise SystemExit('unexpected release contents')
+          for a in assets:
+              package = pathlib.Path(a['name'])
+              digest = hashlib.sha256(package.read_bytes()).hexdigest()
+              if a['state'] != 'uploaded' or a['size'] != package.stat().st_size or a.get('digest') != 'sha256:' + digest:
+                  raise SystemExit(f"failed digest for {package}")
+              print(package, digest)
+          PY
+          test "$(gh api "repos/$repo/git/ref/tags/$tag" --jq '.object.sha')" = "$source"
+          release_id=$(jq -r .id "$RUNNER_TEMP/assets.json")
+          gh api --method PATCH "repos/$repo/releases/$release_id" -F draft=false -F prerelease=true --jq .html_url
