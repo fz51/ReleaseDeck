@@ -18,7 +18,7 @@
 
 项目发版的[磁盘余量](project-release.md#磁盘余量)由本机设置控制，跨设备接力须按接手设备重新预检。容量计算在 core/storage.go，上传前复核在 lib/project_storage.dart 和 lib/transport.dart，落盘检查在 assets/runner.py。修改后运行 test/project_storage_live_test.dart、test/project_safety_test.dart 和 test/test_storage_reserve.py。回环测试只在真实磁盘超过测试门槛时向下限制只读报告并记录原数值，不填满磁盘。
 
-从本次交付的审查分支、Git bundle 或同一提交的源码 ZIP 接续。基线为 [v0.1.0-preview-4](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-4) 的 `3884d06`。本轮项目发布、独立远程连接和文件直传只在审查代码中。不要用旧版安装包或未包含这些文件的主分支替代。先核对提交和工作区状态。
+项目发布、独立远程连接、常驻标签和文件直传已合入默认分支 `main`（`0bc9cd8`）。请从 [v0.1.0-preview.5](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview.5) 或包含该合并记录的较新提交接续，先核对提交和工作区状态。旧的 preview-4 缺少这些入口。Mac 更新接入和发行前门槛见[签名更新与验收](macos-update.md)。
 
 先读 [README](../README.md)、[首次验收](acceptance.md)、[构建与测试](build.md) 和 [远端发布约束](runner.md)。按[项目发布与验收](project-release.md)理解操作范围。以项目包为发布主体，单个服务实例为执行单元。桌面与手机共用 Flutter 客户端。当前主机适配 Linux SSH、SFTP 和 Python 3.9+。
 

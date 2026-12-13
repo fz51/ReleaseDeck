@@ -1,6 +1,6 @@
-# 项目发布与排障 · 本地审查版
+# 项目发布与排障
 
-本轮以 [preview-4](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-4) 的 `3884d06` 为起点。以下流程需要本轮源码。已发布的旧客户端仍按[单实例手册](acceptance.md)操作。没有把本轮变更推送至发行渠道。
+这些流程适用于 [v0.1.0-preview.5](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview.5)。使用 preview-4 或更早客户端时，请按[单实例手册](acceptance.md)操作，升级前先保存本机配置。
 
 ## 跨批次排障与交接
 
