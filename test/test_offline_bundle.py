@@ -293,6 +293,87 @@ class BundleTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 opened.copy("first", MutatingOutput())
 
+    def test_same_metadata_mutations_refused_even_without_kernel_events(self):
+        path = self.path
+        data = b"a" * (300 * 1024)
+        original = packed(manifest([entry("first", data), entry("last", b"last")]),
+                          data + b"last")
+        watch_input = bundle._watch_input
+        for fallback in (False, True):
+            for phase in ("before", "during"):
+                with self.subTest(fallback=fallback, phase=phase):
+                    self.write(original)
+                    # Emulate two writes in the same filesystem clock tick.
+                    frozen = bundle._identity(path.stat())
+                    with mock.patch.object(bundle, "_identity", return_value=frozen), \
+                            mock.patch.object(bundle, "_watch_input",
+                                              side_effect=(lambda fd: None) if fallback else watch_input):
+                        with Bundle(path) as opened:
+                            destination = io.BytesIO()
+                            opened.copy("last", destination)
+                            self.assertEqual(destination.getvalue(), b"last")
+                            def mutate():
+                                with path.open("r+b") as target:
+                                    target.seek(-1, os.SEEK_END)
+                                    target.write(b"X")
+
+                            class Output(io.BytesIO):
+                                def write(self, chunk):
+                                    if not self.tell() and phase == "during":
+                                        mutate()
+                                    return super().write(chunk)
+
+                            if phase == "before":
+                                mutate()
+                            output = Output()
+                            with self.assertRaisesRegex(ValueError, "发生变化"):
+                                opened.copy("first", output)
+                            if phase == "before":
+                                self.assertEqual(output.getvalue(), b"")
+                            # A consumed event must not make the same handle usable.
+                            with self.assertRaises(ValueError):
+                                opened.copy("first", io.BytesIO())
+                        self.assertEqual(path.stat().st_size, len(original))
+
+    def test_fallback_rechecks_already_read_payload_before_exposing_manifest(self):
+        header = manifest([entry("first", b"first"), entry("last", b"last")])
+        self.write(packed(header, b"firstlast"))
+        frozen = bundle._identity(self.path.stat())
+        original_read = bundle._read_exact
+        changed = False
+
+        def read(source, size):
+            nonlocal changed
+            block = original_read(source, size)
+            if block == b"last" and not changed:
+                changed = True
+                with self.path.open("r+b") as writer:
+                    writer.seek(-9, os.SEEK_END)
+                    writer.write(b"X")
+            return block
+
+        opened = Bundle(self.path)
+        with mock.patch.object(bundle, "_watch_input", return_value=None), \
+                mock.patch.object(bundle, "_identity", return_value=frozen), \
+                mock.patch.object(bundle, "_read_exact", side_effect=read):
+            with self.assertRaisesRegex(ValueError, "发生变化"):
+                with opened:
+                    self.fail("stale manifest exposed")
+        self.assertTrue(changed)
+        with self.assertRaises(ValueError):
+            _ = opened.sha256
+
+    def test_watch_is_closed_on_success_and_malformed_input(self):
+        if not Path("/proc/self/fd").is_dir():
+            self.skipTest("fd inventory unavailable")
+        before = set(os.listdir("/proc/self/fd"))
+        for _ in range(12):
+            self.write()
+            with Bundle(self.path) as opened:
+                opened.copy("api", io.BytesIO())
+            self.rejected(b"bad")
+        self.assertEqual(set(os.listdir("/proc/self/fd")), before)
+
     def test_short_reads_loop_and_mid_scan_change_rejected(self):
         self.write()
         read = bundle._read_exact

@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import sys
 import struct
 from typing import BinaryIO, Optional
 
@@ -265,6 +266,35 @@ def _write_all(destination: BinaryIO, chunk: bytes) -> None:
         view = view[written:]
 
 
+def _watch_input(descriptor: int) -> Optional[int]:
+    """Watch only the already-open Linux inode. Otherwise rehash at copy boundaries."""
+    if not sys.platform.startswith("linux"):
+        return None
+    watch = -1
+    try:
+        import ctypes
+        libc = ctypes.CDLL(None)
+        init = libc.inotify_init1
+        init.argtypes = [ctypes.c_int]
+        init.restype = ctypes.c_int
+        add = libc.inotify_add_watch
+        add.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_uint32]
+        add.restype = ctypes.c_int
+        watch = init(os.O_CLOEXEC | os.O_NONBLOCK)
+        if watch < 0:
+            return None
+        # IN_MODIFY, IN_ATTRIB, IN_CLOSE_WRITE, IN_DELETE_SELF, IN_MOVE_SELF.
+        # No directory watch, and no path from the manifest or the user.
+        name = f"/proc/self/fd/{descriptor}".encode("ascii")
+        if add(watch, name, 0x002 | 0x004 | 0x008 | 0x400 | 0x800) >= 0:
+            return watch
+    except (ImportError, AttributeError, OSError):
+        pass
+    if watch >= 0:
+        os.close(watch)
+    return None
+
+
 class Bundle:
     """`with Bundle(Path(...)) as bundle:` 完整校验后只读访问。
 
@@ -279,6 +309,9 @@ class Bundle:
         except Exception:
             raise ValueError("离线包路径无效") from None
         self._file: Optional[BinaryIO] = None
+        self._watch: Optional[int] = None
+        self._dirty = False
+        self._length = 0
         self._snapshot = None
         self._manifest = None
         self._items = None
@@ -304,6 +337,9 @@ class Bundle:
             except Exception:
                 os.close(descriptor)
                 raise
+            self._watch = _watch_input(self._file.fileno())
+            self._dirty = False
+            self._length = before.st_size
             self._snapshot = _identity(before)
             self._unchanged()
             whole = hashlib.sha256()
@@ -333,12 +369,13 @@ class Bundle:
                 _require(payload.hexdigest() == item["sha256"], "包内制品摘要不匹配")
             _require(self._file.tell() == before.st_size and not self._file.read(1),
                      "离线包含尾随数据")
-            self._unchanged()
+            expected = whole.hexdigest()
+            self._unchanged(expected)
             self._offsets = offsets
             self._manifest = manifest
             self._items = ordered
             self._digest = digest.hex()
-            self._sha256 = whole.hexdigest()
+            self._sha256 = expected
             return self
         except _Invalid as error:
             self._close()
@@ -348,6 +385,12 @@ class Bundle:
             raise ValueError("无法读取或校验离线包") from None
 
     def _close(self) -> None:
+        if self._watch is not None:
+            watch, self._watch = self._watch, None
+            try:
+                os.close(watch)
+            except OSError:
+                pass
         if self._file is not None:
             try:
                 self._file.close()
@@ -359,8 +402,36 @@ class Bundle:
         self._close()
         return False
 
-    def _unchanged(self) -> None:
+    def _check_content(self, expected: Optional[str]) -> None:
+        # A same-length write can share both mtime and ctime with the original.
+        # Fail closed for any queued event, an invalid watch, or queue overflow.
+        _require(not self._dirty, "离线包在读取期间发生变化")
+        if self._watch is not None:
+            try:
+                os.read(self._watch, 4096)
+            except BlockingIOError:
+                return
+            except OSError:
+                pass
+            self._dirty = True
+            raise _Invalid("离线包在读取期间发生变化")
+        if expected is None:
+            return
+        # No inotify or procfs. Recheck the entire approved byte range, including
+        # other services. Bound reads even if the file keeps growing.
+        self._file.seek(0)
+        remaining = self._length
+        whole = hashlib.sha256()
+        while remaining:
+            chunk = _read_exact(self._file, min(_BLOCK, remaining))
+            remaining -= len(chunk)
+            whole.update(chunk)
+        self._dirty = bool(self._file.read(1)) or whole.hexdigest() != expected
+        _require(not self._dirty, "离线包在读取期间发生变化")
+
+    def _unchanged(self, expected: Optional[str] = None) -> None:
         _require(self._file is not None, "离线包尚未打开或已关闭")
+        self._check_content(expected or self._sha256)
         descriptor = os.fstat(self._file.fileno())
         path = self._path.lstat()
         _require(stat.S_ISREG(descriptor.st_mode) and stat.S_ISREG(path.st_mode)

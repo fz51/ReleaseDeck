@@ -74,6 +74,25 @@ jobs:
         run: python3 -m unittest discover -s test -p 'test_*.py'
       - name: 验证更新器签名、暂存、恢复与异常路径
         run: go -C tools/winupdate test -count=1 -v ./...
+      - name: 打包并复核 Linux 离线工具
+        run: |
+          mkdir -p offline-linux
+          python3 -I tools/offline/build.py offline-linux/rd-offline.pyz
+          python3 -I offline-linux/rd-offline.pyz --help
+          cp docs/offline.md docs/project-release.md offline-linux/
+          cd offline-linux
+          sha256sum rd-offline.pyz > SHA256SUMS
+          sha256sum --check SHA256SUMS
+          echo '### 单机 Linux 离线工具' >> "$GITHUB_STEP_SUMMARY"
+          echo '核对解压后的文件 SHA-256' >> "$GITHUB_STEP_SUMMARY"
+          sed 's/^/    /' SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+      - name: 提供离线工具和手册
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-linux
+          path: offline-linux/
+          if-no-files-found: error
+          retention-days: 14
       - name: 选择本次构建目标
         id: platforms
         env:
