@@ -27,8 +27,11 @@ env:
 jobs:
   verify:
     runs-on: ubuntu-22.04
-    timeout-minutes: 20
+    timeout-minutes: 45
+    env:
+      SOURCE_REF: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'verify/') && github.event.pull_request.head.sha || github.sha }}
     outputs:
+      source_ref: ${{ steps.platforms.outputs.source_ref }}
       platforms: ${{ steps.platforms.outputs.matrix }}
       app_tag: ${{ steps.platforms.outputs.app_tag }}
       build_ref: ${{ steps.platforms.outputs.build_ref }}
@@ -36,6 +39,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ env.SOURCE_REF }}
       - uses: subosito/flutter-action@v2
         with:
           flutter-version: ${{ env.FLUTTER_VERSION }}
@@ -57,8 +61,15 @@ jobs:
           python-version: '3.12'
       - name: 安装回环 SSH 验证依赖
         run: python3 -m pip install "asyncssh>=2.20,<3" "bcrypt>=4,<6"
+      - uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: '17'
       - name: 验证桌面与手机界面、真实 SSH 和 SFTP 通信
-        run: RELEASEDECK_SSH_TEST_PYTHON="$(command -v python3)" flutter test
+        run: |
+          export RELEASEDECK_TEST_JAVA="$JAVA_HOME/bin/java"
+          export RELEASEDECK_SSH_TEST_PYTHON="$(command -v python3)"
+          flutter test --no-pub --concurrency=3 --reporter expanded
       - name: 测试部署执行器
         run: python3 -m unittest discover -s test -p 'test_*.py'
       - name: 验证更新器签名、暂存、恢复与异常路径
@@ -96,14 +107,18 @@ jobs:
               raise SystemExit('未找到构建平台')
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               print('app_tag=' + tag, file=output)
-              print('build_ref=' + os.environ['GITHUB_SHA'][:10], file=output)
+              print('source_ref=' + os.environ['SOURCE_REF'], file=output)
+              print('build_ref=' + os.environ['SOURCE_REF'][:10], file=output)
               print('matrix=' + json.dumps(selected), file=output)
           PYTHON
 
   preview:
     needs: verify
-    # 主分支与合并请求仅验证。预览标签推送或手动触发时生成五端包。
-    if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    # 本仓库的 verify/ 验收分支通过 PR 跑五端，普通 PR 和 main 仍只验证。
+    if: >-
+      github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/') ||
+      (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository &&
+       startsWith(github.head_ref, 'verify/'))
     strategy:
       fail-fast: false
       matrix:
@@ -118,6 +133,7 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+          ref: ${{ needs.verify.outputs.source_ref }}
       - uses: actions/setup-go@v6
         with:
           go-version: '1.27.x'
@@ -244,12 +260,34 @@ jobs:
       - name: 校验压缩包及关键程序文件
         run: python .github/workflows/check_package.py
       - uses: actions/upload-artifact@v4
+        id: upload
         with:
           name: preview-${{ matrix.target }}
           path: ${{ matrix.artifact }}
           compression-level: 0
           if-no-files-found: error
           retention-days: 14
+      - name: 汇总下载地址与包内文件校验值
+        shell: bash
+        env:
+          DOWNLOAD_URL: ${{ steps.upload.outputs.artifact-url }}
+          SOURCE_REF: ${{ needs.verify.outputs.source_ref }}
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import hashlib, os
+          package = Path(os.environ['ARTIFACT'])
+          with package.open('rb') as f:
+              sha = hashlib.file_digest(f, 'sha256').hexdigest()
+          with open(os.environ['GITHUB_STEP_SUMMARY'], 'a', encoding='utf-8') as out:
+              print(f"### [{package.name}]({os.environ['DOWNLOAD_URL']})", file=out)
+              print(f"构建提交 `{os.environ['SOURCE_REF']}`，附件保留 14 天。", file=out)
+              print(f"\n解开 Actions 外层 ZIP 后核对文件 SHA-256\n\n`{sha}`", file=out)
+              if 'android' in package.name:
+                  print('\n临时调试签名，仅供隔离环境验收，勿卸载或覆盖已有应用。', file=out)
+              if 'ios' in package.name:
+                  print('\n仅适用于 iOS 模拟器。', file=out)
+          PY
 
   prerelease:
     needs: [verify, preview]
