@@ -49,6 +49,50 @@ Future<void> open(WidgetTester tester, ValueChanged<Service?> result,
 }
 
 void main() {
+  test('旧配置默认不传版本开关，损坏的核验策略不能静默关闭', () {
+    expect(Service.fromJson(source.toJson()).verifyVersion, isFalse);
+    expect(deck.targets.single.command('status'),
+        isNot(contains('verifyVersion')));
+    for (final field in [null, 1, 'false']) {
+      expect(
+          () => Service.fromJson({...source.toJson(), 'verifyVersion': field}),
+          throwsFormatException);
+    }
+    expect(
+        () => Service.fromJson(
+            {...source.toJson(), 'verifyVersion': true, 'healthUrl': ''}),
+        throwsFormatException);
+  });
+
+  testWidgets('手机启用运行版本核验需有效地址，告知兼容限制后保存并用于所有请求', (tester) async {
+    tester.view.physicalSize = const Size(360, 640);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    Service? saved;
+    await open(tester, (s) => saved = s, template: source);
+    await enter(tester, 'root', '~/prod/api');
+    await tester.ensureVisible(field('verifyVersion'));
+    await tester.pumpAndSettle();
+    expect(
+        tester.widget<SwitchListTile>(field('verifyVersion')).value, isFalse);
+    expect(find.textContaining('X-Release-Version'), findsOneWidget);
+    expect(find.textContaining('升级客户端'), findsOneWidget);
+    await tester.tap(field('verifyVersion'));
+    await tester.pumpAndSettle();
+    await save(tester);
+    expect(saved, isNull);
+    expect(find.text('核验运行版本需要健康检查地址'), findsOneWidget);
+    await enter(tester, 'healthUrl', 'https://localhost/check');
+    await save(tester);
+    expect(saved?.verifyVersion, isTrue);
+    final roundTrip = Service.fromJson(saved!.toJson());
+    final target = Target(deck.projects.first, production, roundTrip);
+    for (final action in ['status', 'deploy', 'rollback', 'logs']) {
+      expect(target.command(action)['verifyVersion'], isTrue);
+    }
+  });
+
   testWidgets('手机参考其他环境时只复用服务名与连接信息', (tester) async {
     tester.view.physicalSize = const Size(360, 640);
     tester.view.devicePixelRatio = 1;

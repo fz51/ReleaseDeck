@@ -4,9 +4,14 @@ import 'dart:io';
 import 'dart:isolate';
 import 'dart:typed_data' show BytesBuilder;
 
-import 'package:crypto/crypto.dart';
 import 'package:dartssh2/dartssh2.dart';
 import 'package:flutter/services.dart';
+
+import 'deployment_upload.dart';
+import 'transport_failure.dart';
+import 'project_storage.dart';
+
+export 'transport_failure.dart';
 
 /// 每个请求独占连接。只返回远端的结构化结果，认证信息不进入请求和日志。
 class SshTransport {
@@ -45,18 +50,19 @@ class SshTransport {
         port > 65535) {
       throw const TransportFailure('请检查 SSH 地址、端口和用户名');
     }
+    UploadSpaceCheck? storage;
+    FileStat? selected;
     if (action == 'deploy') {
       final id = payload['requestId'];
       if (id is! String || !_requestId.hasMatch(id)) {
         throw const TransportFailure('发布请求编号无效');
       }
-      final file = localPath == null ? null : await File(localPath).stat();
-      if (file == null || file.type != FileSystemEntityType.file) {
+      if (localPath == null) {
         throw const TransportFailure('找不到发布文件，请重新选择');
       }
-      if (file.size == 0 || file.size > 2 * 1024 * 1024 * 1024) {
-        throw const TransportFailure('上传文件为空或超过 2 GiB');
-      }
+      selected = await deploymentUploadSource(File(localPath));
+      storage = UploadSpaceCheck.fromDeployment(
+          payload, selected.size, expectedSha256);
       if (expectedSha256 != null &&
           !RegExp(r'^[0-9a-fA-F]{64}$').hasMatch(expectedSha256)) {
         throw const TransportFailure('预期的制品 SHA-256 格式无效');
@@ -120,9 +126,33 @@ class SshTransport {
         await client.authenticated.timeout(const Duration(minutes: 2));
         if (!verified) throw const TransportFailure('服务器指纹未通过确认');
 
-        Future<Map<String, dynamic>> perform() async {
-          if (action == 'deploy') {
-            final channel = sftp = await connected.sftp().timeout(_ioTimeout);
+        const lost = TransportFailure('SSH 已断开，请刷新远端状态后再决定是否重试');
+        final disconnected = connected.done.then<Never>((_) => throw lost);
+        void ensureActive() {
+          if (!active || connected.isClosed) throw lost;
+        }
+
+        if (action == 'deploy') {
+          // 用户确认、等待授权及前一实例执行期间容量都可能变化。使用同一
+          // 已认证连接重新读取，禁止把只读探测记成已派发的变更请求。
+          final guard = storage;
+          if (guard != null) {
+            final status = await Future.any<Map<String, dynamic>>([
+              _execute(connected, source, guard.probe(payload), null,
+                  ensureActive, disconnected),
+              disconnected,
+            ]).timeout(const Duration(minutes: 4));
+            await Future.any<void>(
+                [guard.verify(payload, status), disconnected]);
+            ensureActive();
+          }
+          Future<void> upload() async {
+            final file = File(localPath!);
+            final original = selected!;
+            await checkDeploymentSource(file, original);
+            ensureActive();
+            final channel = await _openChannel(connected.sftp(), disconnected);
+            sftp = channel;
             await _ensureInbox(channel);
             final path = '$_inbox/${payload['requestId']}.part';
             // 仅在独占创建成功后才标记归属，不能覆盖或清理重复请求的文件。
@@ -135,7 +165,8 @@ class SshTransport {
                 )
                 .timeout(_ioTimeout);
             ownedUpload = path;
-            final digest = await _upload(File(localPath!), remote, progress);
+            final digest = await _upload(
+                file, remote, progress, original, ensureActive, disconnected);
             if (expectedSha256 != null &&
                 digest != expectedSha256.toLowerCase()) {
               throw const TransportFailure('制品 SHA-256 与已验证版本不一致，已停止发布');
@@ -143,17 +174,18 @@ class SshTransport {
             payload['upload'] = path;
             payload['sha256'] = digest;
           }
-          // 健康检查失败后远端还会尝试恢复旧版本，等待时间须覆盖整个流程。
-          return _execute(connected, source, payload, onDispatch)
-              .timeout(const Duration(minutes: 4));
+
+          await Future.any<void>([upload(), disconnected]);
         }
 
-        // 网络突然中断时部分通道不会收到结束包，不等待健康检查超时。
-        return await Future.any([
-          perform(),
-          connected.done.then<Map<String, dynamic>>(
-              (_) => throw const TransportFailure('SSH 已断开，请刷新远端状态后再决定是否重试')),
-        ]);
+        // 只给执行阶段计时。断线可能不再收到通道结束包，必须让断线和
+        // 正常结果共用同一个超时计时器，任意一方收尾都立即撤销它。
+        ensureActive();
+        return await Future.any<Map<String, dynamic>>([
+          _execute(connected, source, payload, onDispatch, ensureActive,
+              disconnected),
+          disconnected,
+        ]).timeout(const Duration(minutes: 4));
       } on SSHAuthFailError {
         throw const TransportFailure('SSH 认证失败，请检查用户名及认证方式');
       } on SSHError {
@@ -239,61 +271,72 @@ class SshTransport {
   }
 
   static Future<String> _upload(
-      File local, SftpFile remote, void Function(double)? progress) async {
-    // 先将远端文件设为 0600，再写入数据。每批只在内存中保留 512 KiB。
-    await remote
-        .setStat(SftpFileAttrs(mode: const SftpFileMode.value(0x180)))
-        .timeout(_ioTimeout);
-    final before = await local.stat();
-    if (before.type != FileSystemEntityType.file || before.size == 0) {
-      throw const TransportFailure('请选择非空的普通文件');
-    }
-    Stream<List<int>> chunks() async* {
-      final source = await local.open();
-      try {
-        var sent = 0;
-        while (sent < before.size) {
-          final chunk = await source.read(512 * 1024);
-          if (chunk.isEmpty || sent + chunk.length > before.size) {
-            throw const TransportFailure('上传期间制品内容发生变化，请重新选择');
-          }
-          // 只统计 SFTP 服务器已确认写入的字节，同时对同一批数据计算摘要。
-          await remote.writeBytes(chunk, offset: sent).timeout(_ioTimeout);
-          sent += chunk.length;
-          progress?.call(sent / before.size);
-          yield chunk;
+      File local,
+      SftpFile remote,
+      void Function(double)? progress,
+      FileStat original,
+      void Function() ensureActive,
+      Future<Never> disconnected) async {
+    // 只写排他创建的临时文件，权限确认在首个数据包之前。
+    var closing = false;
+    try {
+      await _openChannel(
+          remote.setStat(SftpFileAttrs(mode: const SftpFileMode.value(0x180))),
+          disconnected);
+      final digest = await uploadVerifiedBytes(
+          file: local,
+          expectedSize: original.size,
+          selected: original,
+          ensureActive: ensureActive,
+          progress: progress,
+          write: (chunk, offset) => _openChannel(
+              remote.writeBytes(chunk, offset: offset), disconnected));
+      closing = true;
+      await _openChannel(remote.close(), disconnected);
+      await checkDeploymentSource(local, original);
+      ensureActive();
+      return digest;
+    } finally {
+      if (!closing) {
+        // 本机核对失败也应先关闭远端句柄；保留原始故障供上层判断。
+        try {
+          ensureActive();
+          await _openChannel(remote.close(), disconnected);
+        } catch (_) {
+          // 外层只清理本请求独占的文件，并关闭通道和会话。
         }
-      } finally {
-        await source.close();
       }
     }
-
-    final digest = await sha256.bind(chunks()).single;
-    await remote.close().timeout(_ioTimeout);
-    final after = await local.stat();
-    if (after.size != before.size || after.modified != before.modified) {
-      throw const TransportFailure('上传期间制品内容发生变化，请重新选择');
-    }
-    return digest.toString();
   }
+
+  // 对端可能在确认通道之前断开，此时库的打开请求未必会完成。
+  // SSH 和 SFTP 都应在断线时同时释放本次打开操作的超时计时器。
+  static Future<T> _openChannel<T>(
+          Future<T> opening, Future<Never> disconnected) =>
+      Future.any<T>([opening, disconnected]).timeout(_ioTimeout);
 
   static Future<Map<String, dynamic>> _execute(
       SSHClient client,
       String source,
       Map<String, dynamic> payload,
-      FutureOr<void> Function()? onDispatch) async {
+      FutureOr<void> Function()? onDispatch,
+      void Function() ensureActive,
+      Future<Never> disconnected) async {
     // 命令只包含内置脚本。压缩以减小 SSH 请求，所有业务参数走标准输入，
     // 即使路径含空格、引号或换行，也不参与远端 shell 解析。
     final script = base64Encode(zlib.encode(utf8.encode(source)));
-    final session = await client
-        .execute(
-            'python3 -I -c "import base64,zlib;exec(zlib.decompress(base64.b64decode(\'$script\')))"')
-        .timeout(_ioTimeout);
+    final session = await _openChannel(
+        client.execute(
+            'python3 -I -c "import base64,zlib;exec(zlib.decompress(base64.b64decode(\'$script\')))"'),
+        disconnected);
     try {
       final output = BytesBuilder(copy: false);
       // 到此才开始提交操作。指纹、认证和制品校验失败时无需追查远端记录。
       // 只有本机已记下请求编号，才能把改变远端状态的参数送上通道。
+      ensureActive();
       await onDispatch?.call();
+      // 依赖复核或本机写入回执也需要时间。若此时已断开，不再发送请求。
+      ensureActive();
       await Future.wait<void>([
         session.done,
         session.stderr.drain<void>(),
@@ -323,14 +366,4 @@ class SshTransport {
       session.close();
     }
   }
-}
-
-/// 给界面展示的错误消息，不向上透传 SSH 库的原始诊断信息。
-class TransportFailure implements Exception {
-  const TransportFailure(this.message);
-
-  final String message;
-
-  @override
-  String toString() => message;
 }

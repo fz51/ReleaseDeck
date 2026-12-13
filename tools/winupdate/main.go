@@ -12,14 +12,10 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"time"
-)
 
-// 仅允许发布者在代码审查后固定正式公钥。永不从安装包、配置、命令行或网络导入。
-// 空值明确关闭自动安装，测试密钥只存在于 *_test.go 的测试进程内。
-const publisherKey = ""
+	"github.com/fz51/ReleaseDeck/tools/winupdate/internal/releaseformat"
+)
 
 var currentTag string // 由构建时 -X main.currentTag 注入
 
@@ -29,29 +25,15 @@ type request struct {
 }
 
 func pinnedKey() ed25519.PublicKey {
-	raw, err := base64.StdEncoding.Strict().DecodeString(publisherKey)
+	raw, err := base64.StdEncoding.Strict().DecodeString(builtInPublisherKey())
 	if err != nil || len(raw) != ed25519.PublicKeySize || bytes.Equal(raw, make([]byte, 32)) {
 		return nil
 	}
 	return ed25519.PublicKey(raw)
 }
 
-var releaseTagRE = regexp.MustCompile(`^v(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})(?:-preview[.-]([1-9][0-9]{0,8}))?$`)
-
 func parseTag(tag string) ([4]int, bool) {
-	var parts [4]int
-	match := releaseTagRE.FindStringSubmatch(tag)
-	if match == nil {
-		return parts, false
-	}
-	for i, s := range match[1:] {
-		if i == 3 && s == "" {
-			parts[i] = 1000000000
-			continue
-		}
-		parts[i], _ = strconv.Atoi(s)
-	}
-	return parts, true
+	return releaseformat.ParseTag(tag)
 }
 func newer(target, current string) bool {
 	a, ok := parseTag(target)
@@ -72,7 +54,7 @@ func newer(target, current string) bool {
 
 // 签名同时绑定项目、平台、目标版本、文件名、字节数及字节摘要。预览序号的两种写法等价比较，签名仍按发行原文核验。
 func signingPayload(tag string, size int64, digest [32]byte) []byte {
-	return []byte(fmt.Sprintf("fz51/ReleaseDeck/windows-x64/v1\n%s\nReleaseDeck-windows-x64.zip\n%d\n%x\n", tag, size, digest))
+	return releaseformat.Payload(tag, size, digest)
 }
 
 func sameHelper(exe string) bool {

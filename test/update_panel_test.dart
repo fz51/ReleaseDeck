@@ -12,6 +12,8 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:releasedeck/updates.dart';
 import 'package:releasedeck/windows_installer.dart';
 
+import '../tools/windows_e2e/app.dart' as acceptance;
+
 const _root = 'https://github.com/fz51/ReleaseDeck/releases';
 const _tag = 'v0.1.0-preview-3';
 const _old = 'v0.1.0-preview.2';
@@ -23,12 +25,14 @@ class _Service extends ReleaseUpdates {
   int signatureLength = 64;
   int signatures = 0;
   String? failure;
+  bool deferred = false;
+  bool current = false;
   int checks = 0;
   Directory? path;
   @override
   Future<UpdateInfo> check(String currentTag) async {
     checks++;
-    if (failure != null) throw UpdateFailure(failure!);
+    if (failure != null) throw UpdateFailure(failure!, deferred: deferred);
     return ReleaseUpdates.select([
       {
         'tag_name': _tag,
@@ -52,7 +56,7 @@ class _Service extends ReleaseUpdates {
             },
         ],
       }
-    ], currentTag, platform: platform);
+    ], current ? _tag : currentTag, platform: platform);
   }
 
   @override
@@ -64,14 +68,20 @@ class _Service extends ReleaseUpdates {
   }
 
   @override
+  Future<void> verifyDownload(UpdateInfo info, String path) async {}
+
+  @override
   Future<Uint8List> signature(UpdateInfo info) async {
     signatures++;
     return Uint8List(signatureLength);
   }
 
   @override
-  void cancel() =>
+  void cancel() {
+    if (path != null && !task.isCompleted) {
       task.completeError(const UpdateFailure('取消', cancelled: true));
+    }
+  }
 }
 
 class _Installer extends WindowsInstaller {
@@ -79,10 +89,14 @@ class _Installer extends WindowsInstaller {
   int installs = 0;
   String? failure;
   Completer<void>? pending;
+  Completer<bool>? status;
   @override
   bool get supported => true;
   @override
-  Future<bool> configured() async => configuredKey;
+  Future<InstallerStatus> readiness() async =>
+      (status == null ? configuredKey : await status!.future)
+          ? InstallerStatus.ready
+          : InstallerStatus.disabled;
   @override
   Future<void> install(
       {required String packagePath,
@@ -212,6 +226,79 @@ void main() {
     expect(controller.savedPath, isNotNull);
   });
 
+  testWidgets('重新检查失败和重启只保留新版提醒，清空下载、安装和签名权限', (tester) async {
+    final installer = await downloadedWindows();
+    expect(controller.canInstall, isTrue);
+    service.failure = 'GitHub 限流';
+    await controller.check();
+    final attempted = controller.checkedAt;
+    expect(controller.error, service.failure);
+    expect(controller.latestTag, _tag);
+    expect(controller.savedPath, isNull);
+    expect(controller.canInstall, isFalse);
+    expect(controller.installerConfigured, isFalse);
+    service.deferred = true;
+    await controller.check();
+    expect(controller.checkedAt, same(attempted));
+    controller.dispose();
+    controller = UpdateController(
+        currentTag: _old,
+        updates: service,
+        installer: installer,
+        previousTag: controller.latestTag,
+        previousFailure: true);
+    await render(tester);
+    expect(find.textContaining('上次发现 $_tag'), findsOneWidget);
+    expect(find.textContaining('上次检查未成功'), findsOneWidget);
+    await controller.check();
+    await tester.pumpAndSettle();
+    expect(controller.checkedAt, isNull);
+    expect(find.textContaining('上次发现 $_tag'), findsOneWidget);
+    expect(find.text('选择目录并下载'), findsNothing);
+    expect(find.text('退出并安装'), findsNothing);
+    expect(service.signatures, 0);
+    service.failure = null;
+    service.current = true;
+    await controller.check();
+    await tester.pumpAndSettle();
+    expect(controller.available, isFalse);
+    expect(find.text('未发现更新'), findsOneWidget);
+    expect(find.textContaining('上次发现'), findsNothing);
+  });
+
+  test('等待助手就绪时取消检查，迟到的结果不会写入或恢复安装入口', () async {
+    final installer = await downloadedWindows();
+    final previous = controller.checkedAt;
+    installer.status = Completer<bool>();
+    final check = controller.check();
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.checking, isTrue);
+    controller.cancel();
+    installer.status!.complete(true);
+    await check;
+    expect(controller.notice, '已取消检查。');
+    expect(controller.latestTag, _tag);
+    expect(controller.canInstall, isFalse);
+    expect(controller.installerConfigured, isFalse);
+    expect(controller.checkedAt, same(previous));
+    expect(controller.savedPath, isNull);
+  });
+
+  test('确认后等待助手期间页面已离开，不再请求签名或安装', () async {
+    final installer = await downloadedWindows();
+    installer.status = Completer<bool>();
+    var active = true;
+    final install =
+        controller.install(confirm: () async => true, allowed: () => active);
+    await Future<void>.delayed(Duration.zero);
+    expect(controller.installing, isTrue);
+    active = false;
+    installer.status!.complete(true);
+    await install;
+    expect(service.signatures, 0);
+    expect(installer.installs, 0);
+  });
+
   test('缺少签名不可安装，确认取消不读取签名也不启动安装', () async {
     var installer = await downloadedWindows(signed: false);
     expect(controller.canInstall, isFalse);
@@ -242,6 +329,45 @@ void main() {
     expect(installer.installs, 0);
     expect(controller.installing, isFalse);
     expect(find.text('退出并安装'), findsOneWidget);
+  });
+
+  testWidgets('Windows验收实际设置页可进入确认框，伪造签名拒绝后继续留在设置页', (tester) async {
+    final installer = await downloadedWindows();
+    installer.failure = '发布者签名无效，保留当前版本。';
+    SharedPreferences.setMockInitialValues({});
+    final store = DeckStore(await SharedPreferences.getInstance());
+    await tester.pumpWidget(MaterialApp(
+        home: SettingsPage(
+            initial: const Preferences(),
+            deck: const Deck(),
+            store: store,
+            updates: controller)));
+    await tester.scrollUntilVisible(find.text('退出并安装'), 180,
+        scrollable: find
+            .descendant(
+                of: find.byType(SettingsPage),
+                matching: find.byType(Scrollable))
+            .first);
+
+    void press(String label) {
+      final button = acceptance.actionButton(label);
+      expect(button, isNotNull);
+      (button!.widget as FilledButton).onPressed!();
+    }
+
+    press('退出并安装');
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(acceptance.actionButton('退出并安装'), isNull);
+    expect(service.signatures, 0);
+    press('确认退出并安装');
+    await tester.pumpAndSettle();
+    expect(service.signatures, 1);
+    expect(installer.installs, 1);
+    expect(controller.installing, isFalse);
+    expect(controller.error, installer.failure);
+    expect(find.byType(SettingsPage), findsOneWidget);
+    expect(acceptance.actionButton('退出并安装'), isNotNull);
   });
 
   test('拒绝非 64 字节签名，安装失败保留下载且可重试', () async {
@@ -296,7 +422,12 @@ void main() {
             updates: controller)));
     await tester.tap(find.text('保存设置'));
     await tester.pump();
-    await tester.ensureVisible(find.text('退出并安装'));
+    await tester.scrollUntilVisible(find.text('退出并安装'), 180,
+        scrollable: find
+            .descendant(
+                of: find.byType(SettingsPage),
+                matching: find.byType(Scrollable))
+            .first);
     final install = tester.widget<FilledButton>(find.ancestor(
         of: find.text('退出并安装'),
         matching: find.byWidgetPredicate((widget) => widget is FilledButton)));

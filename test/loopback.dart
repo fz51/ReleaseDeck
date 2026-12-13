@@ -12,9 +12,24 @@ Future<Directory> newHome() async {
 }
 
 Future<Json> startSsh(String python, Directory home,
-    [List<int> ports = const []]) async {
-  final server = await Process.start(python,
-      ['test/ssh_fixture.py', home.path, ...ports.map((p) => p.toString())]);
+        [List<int> ports = const [], String? projectService]) =>
+    _startFixture(python, home, [
+      if (projectService != null) ...['--project', projectService],
+      ...ports.map((p) => p.toString()),
+    ]);
+
+Future<Json> startNewSiteSsh(String python, LoopbackSite site, Stage stage) {
+  if (site.name != 'fresh' || stage.id == stage.environmentId) {
+    throw ArgumentError('仅允许新建现场的隔离回环站点');
+  }
+  return _startFixture(
+      python, site.home, ['--new-site', stage.id, '${site.port}']);
+}
+
+Future<Json> _startFixture(
+    String python, Directory home, List<String> args) async {
+  final server =
+      await Process.start(python, ['test/ssh_fixture.py', home.path, ...args]);
   final errors = server.stderr.transform(utf8.decoder).join();
   addTearDown(() async {
     await server.stdin.close();
@@ -30,6 +45,27 @@ Future<Json> startSsh(String python, Directory home,
       .transform(const LineSplitter())
       .first;
   return jsonDecode(first) as Map<String, dynamic>;
+}
+
+typedef ProjectNode = ({Service service, LoopbackSite site, Json ssh});
+
+Future<ProjectNode> startProjectNode(
+    String python, String name, bool strict) async {
+  final home = await newHome();
+  final site = await LoopbackSite.start(home, name);
+  site.emitVersion = strict;
+  final ssh = await startSsh(python, home, [site.port], name);
+  final service = Service(
+    name: name,
+    host: '127.0.0.1',
+    user: 'release',
+    port: ssh['port'],
+    root: '~/releasedeck-trial/$name',
+    healthUrl: 'http://127.0.0.1:${site.port}/health',
+    verifyVersion: strict,
+    logFile: site.log.path,
+  );
+  return (service: service, site: site, ssh: ssh);
 }
 
 // 两个独立回环站点，共用同一台隔离 SSH 服务。目录和身份同时受 Python 端白名单校验。
@@ -79,6 +115,9 @@ class LoopbackSite {
   final HttpServer server;
   final unhealthy = Completer<void>();
   bool maintenance = false;
+  String? rejectVersion;
+  bool emitVersion = false;
+  String? reportedVersion;
   int get port => server.port;
   File get log => File('${home.path}/$name.log');
 
@@ -104,7 +143,12 @@ class LoopbackSite {
       final version =
           File('${current.path}/version.txt').readAsStringSync().trim();
       if (path == '/health') {
-        if (maintenance || current.targetSync() != 'releases/$version') {
+        if (emitVersion) {
+          response.headers.set('X-Release-Version', reportedVersion ?? version);
+        }
+        if (maintenance ||
+            rejectVersion == version ||
+            current.targetSync() != 'releases/$version') {
           response.statusCode = 503;
           if (!unhealthy.isCompleted) unhealthy.complete();
         }

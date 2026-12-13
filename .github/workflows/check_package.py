@@ -34,6 +34,10 @@ def _reader(archive, platform):
     for entry in archive if linux else archive.infolist():
         name = _path(entry.name if linux else entry.orig_filename)
         key = name.casefold() if platform == WINDOWS else name
+        # 桌面发布包使用同目录的独立核心。避免误收 tools/prepare_core.py 的测试库。
+        if platform in (WINDOWS, LINUX) and PurePosixPath(name).name.casefold() in (
+                "releasedeckcore.dll", "libreleasedeckcore.so"):
+            raise ValueError(f"桌面包不应包含 Go 核心测试库 {name}")
         if key in seen:
             raise ValueError(f"归档路径重复 {name}")
         seen.add(key)
@@ -105,13 +109,63 @@ def _reader(archive, platform):
     return read
 
 
-def _elf(read, name, machine, snapshot=None, executable=False):
+def _check_exports(name, data, strings, length, indices, prefix=b""):
+    # 只接受导出表指向的完整名称。cgo 跳板和调试字符串可能含相同的后缀。
+    missing = {prefix + symbol + b"\0" for symbol in (b"RDHandle", b"RDTransform")}
+    for index in indices:
+        if index < length:
+            for symbol in tuple(missing):
+                if data.startswith(symbol, strings + index, strings + length):
+                    missing.remove(symbol)
+            if not missing:
+                return
+    labels = ", ".join(symbol[:-1].decode() for symbol in sorted(missing))
+    raise ValueError(f"缺少 Go 核心入口 {labels} {name}")
+
+
+def _elf_bridge(name, data, bits):
+    # Android 的 strip 会删除普通符号表，JNI 库仍需保留 .dynsym 及其字符串表。
+    error = ValueError(f"ELF 动态符号表错误 {name}")
+    if bits == 1:
+        start, = struct.unpack_from("<I", data, 32)
+        stride, count = struct.unpack_from("<HH", data, 46)
+        section = struct.Struct("<10I")
+        symbol = struct.Struct("<I8xBBH")
+    else:
+        start, = struct.unpack_from("<Q", data, 40)
+        stride, count = struct.unpack_from("<HH", data, 58)
+        section = struct.Struct("<IIQQQQIIQQ")
+        symbol = struct.Struct("<IBBH16x")
+    if stride != section.size or start + count * stride > len(data):
+        raise error
+    for i in range(count):
+        entry = section.unpack_from(data, start + i * stride)
+        if entry[1] != 11:  # SHT_DYNSYM
+            continue
+        offset, size, link = entry[4:7]
+        if (entry[9] != symbol.size or size % symbol.size or offset + size > len(data)
+                or link >= count):
+            raise error
+        strings = section.unpack_from(data, start + link * stride)
+        if strings[1] != 3 or strings[4] + strings[5] > len(data):  # SHT_STRTAB
+            raise error
+        records = symbol.iter_unpack(memoryview(data)[offset:offset + size])
+        # STB_GLOBAL | STT_FUNC, STV_DEFAULT，且在本库内定义。
+        indices = (idx for idx, info, other, shndx in records
+                   if info == 0x12 and other & 3 == 0 and 0 < shndx < count)
+        return _check_exports(name, data, strings[4], strings[5], indices)
+    raise error
+
+
+def _elf(read, name, machine, snapshot=None, executable=False, bridge=False):
     data = read(name, executable)
     bits = 1 if machine == 40 else 2
     if (len(data) < (52 if bits == 1 else 64) or data[:7] != b"\x7fELF" + bytes([bits, 1, 1])
             or int.from_bytes(data[16:18], "little") not in ((2, 3) if executable else (3,))
             or int.from_bytes(data[18:20], "little") != machine):
         raise ValueError(f"ELF 格式或架构错误 {name}")
+    if bridge:
+        _elf_bridge(name, data, bits)
     # Windows 和 Linux 的 app.so 同为 ELF x64，使用 Dart 快照头区分目标平台。
     if snapshot and b" " + snapshot + b" " not in data[:4096]:
         raise ValueError(f"Dart 快照目标错误 {name}")
@@ -126,7 +180,36 @@ def _pe(read, name, dll):
         raise ValueError(f"Windows x64 程序格式错误 {name}")
 
 
-def _macho(name, data, executable=False, aot=False):
+def _macho_bridge(name, data, offset, size):
+    # Runner 使用 non-global strip，逐切片读取 LC_SYMTAB 的外部定义。
+    error = ValueError(f"Mach-O 符号表错误 {name}")
+    count, length = struct.unpack_from("<II", data, offset + 16)
+    pos = offset + 32
+    end = pos + length
+    if end > offset + size:
+        raise error
+    for _ in range(count):
+        if pos + 8 > end:
+            raise error
+        cmd, step = struct.unpack_from("<II", data, pos)
+        if step < 8 or pos + step > end:
+            raise error
+        if cmd == 2:  # LC_SYMTAB
+            if step != 24:
+                raise error
+            table, entries, strings, length = struct.unpack_from("<IIII", data, pos + 8)
+            symbol = struct.Struct("<IBB10x")  # nlist_64
+            stop = table + entries * symbol.size
+            if stop > size or strings + length > size:
+                raise error
+            records = symbol.iter_unpack(memoryview(data)[offset + table:offset + stop])
+            indices = (idx for idx, kind, sect in records if kind == 0x0f and sect)  # N_SECT | N_EXT
+            return _check_exports(name, data, offset + strings, length, indices, b"_")
+        pos += step
+    raise error
+
+
+def _macho(name, data, executable=False, aot=False, bridge=False):
     error = ValueError(f"Mach-O 格式或架构错误 {name}")
 
     def thin(offset, size):
@@ -136,6 +219,8 @@ def _macho(name, data, executable=False, aot=False):
         if (magic != 0xfeedfacf or cpu not in (0x01000007, 0x0100000c)
                 or kind != (2 if executable else 6)):
             raise error
+        if bridge:
+            _macho_bridge(name, data, offset, size)
         if aot:
             target = b" x64 macos " if cpu == 0x01000007 else b" arm64 macos "
             if data.find(target, offset, offset + size) < 0:
@@ -176,6 +261,7 @@ def _android(read):
                                    ("x86_64", 62, b"x64 android")):
         _elf(read, f"lib/{abi}/libflutter.so", machine)
         _elf(read, f"lib/{abi}/libapp.so", machine, snapshot)
+        _elf(read, f"lib/{abi}/libReleaseDeckCore.so", machine, bridge=True)
     return "assets/flutter_assets"
 
 
@@ -197,6 +283,8 @@ def _apple(read, simulator):
         runner = read(name)
         if not cpus.issubset(_macho(name, runner)):
             raise ValueError(f"调试库缺少主程序架构 {name}")
+    # 每个架构切片内都要有 C 桥符号。这里补查归档内容，构建阶段用 nm 核实导出。
+    _macho(name, runner, executable=not name.endswith(".dylib"), bridge=True)
     frameworks = f"{root}/Frameworks"
     engine = "Flutter" if simulator else "FlutterMacOS"
     libraries = ["App", engine]
@@ -240,6 +328,7 @@ def check_package(path):
         read = _reader(archive, platform)
         if platform == LINUX:
             _elf(read, "bundle/releasedeck", 62, executable=True)
+            _elf(read, "bundle/ReleaseDeckCore", 62, executable=True)
             _elf(read, "bundle/lib/libflutter_linux_gtk.so", 62)
             _elf(read, "bundle/lib/libapp.so", 62, b"x64 linux")
             _icu(read, "bundle/data/icudtl.dat")
@@ -247,6 +336,7 @@ def check_package(path):
         elif platform == WINDOWS:
             _pe(read, "ReleaseDeck.exe", dll=False)
             _pe(read, "ReleaseDeckUpdate.exe", dll=False)
+            _pe(read, "ReleaseDeckCore.exe", dll=False)
             _pe(read, "flutter_windows.dll", dll=True)
             _elf(read, "data/app.so", 62, b"x64 windows")
             _icu(read, "data/icudtl.dat")

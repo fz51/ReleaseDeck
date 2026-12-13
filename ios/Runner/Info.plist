@@ -23,7 +23,7 @@
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>连接你指定的局域网服务器，发布应用并查看服务日志。</string>
+	<string>连接你指定的局域网服务器，发布应用、排查故障，或与配对的局域网设备直接收发文件。</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

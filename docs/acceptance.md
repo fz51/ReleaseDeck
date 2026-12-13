@@ -2,14 +2,14 @@
 
 ## 进度和结果
 
-[验收记录](acceptance-status.md)列出 `243086a` 的已验证范围。本轮对应 `v0.1.0-preview-4`。下载前先确认发行页上的实际标签和五端构建记录。
+[已发布的 preview-4](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-4) 对应 `3884d06`。下面的单实例验收可在该版本操作。[项目发布、独立远程连接和文件直传](project-release.md) 需要本轮审查源码，旧安装包没有这些入口。请分开核验源码和已发布版本。
 
 | 要查的内容 | 去哪里看 |
 | --- | --- |
 | 自动测试、构建状态、失败原因 | [GitHub Actions](https://github.com/fz51/ReleaseDeck/actions/workflows/preview.yml)，打开运行记录后点对应平台和步骤 |
 | 安装包和校验文件 | [GitHub Releases](https://github.com/fz51/ReleaseDeck/releases)，选择同一标签下的程序包和 `SHA256SUMS` |
 | 业务项目的发布、日志与回退 | 在 ReleaseDeck 选择项目、环境和服务，连接后查看当前版本、发布历史和日志 |
-| 代码开发与验证记录 | 核对 Actions 中的提交、构建目标和客户端显示的版本。对照[验收记录](acceptance-status.md)确认已测范围 |
+| 代码开发与验证记录 | 核对 Actions 中的提交、构建目标和客户端显示的版本。对照[当前审查清单](project-release.md)和[历史记录](acceptance-status.md)确认已测范围 |
 
 [历史版 v0.1.0-preview-3](https://github.com/fz51/ReleaseDeck/releases/tag/v0.1.0-preview-3) 的[五端构建](https://github.com/fz51/ReleaseDeck/actions/runs/48955509315)通过。该版没有设置和更新入口。iOS 仅有模拟器包，请在对应版本的 Actions 运行页面查找附件，需登录 GitHub 并受保留期限制。
 
@@ -27,7 +27,7 @@
 
 ## 用两个小包验证发布
 
-下载 [site-v1.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/v0.1.0-preview-3/test/fixtures/site-v1.zip) 和 [site-v2.zip](https://raw.githubusercontent.com/fz51/ReleaseDeck/v0.1.0-preview-3/test/fixtures/site-v2.zip)，保持 ZIP 格式。每个包只包含静态页面 `index.html` 和版本标记 `version.txt`。
+下载 [site-v1.zip](../test/fixtures/site-v1.zip) 和 [site-v2.zip](../test/fixtures/site-v2.zip)，保持 ZIP 格式。每个包只包含静态页面 `index.html` 和版本标记 `version.txt`。
 
 1. 按[主机接入说明](runner.md)准备一台测试 Linux 主机，使用有可写家目录、可执行 Python 3.9+、可通过 SSH 和 SFTP 登录的测试账号。请勿使用已有站点目录。
 2. 选择「开发」，添加服务 `website`。填写主机、端口和用户，部署目录用 `~/releasedeck-trial/dev`。首次验收留空 systemd、健康检查和日志路径。选择「连接并查看」，通过独立可信渠道核对指纹。首次应该没有版本。

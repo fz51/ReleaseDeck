@@ -3,6 +3,8 @@ import 'dart:io';
 import 'package:flutter/material.dart';
 
 import 'deck.dart';
+import 'server_connection.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 /// 返回经过校验的目标定义。调用方负责持久化，取消对话框不会改变原定义。
 Future<Service?> editService(
@@ -75,18 +77,29 @@ class _ServiceFormState extends State<_ServiceForm> {
   final _inputs = <String, TextEditingController>{};
   final _keys = <String, GlobalKey>{};
   final _errors = <String, String>{};
+  late String _deploymentType;
+  late bool _verifyVersion, _reuseHost;
 
   @override
   void initState() {
     super.initState();
     final saved = widget.original;
     final source = saved ?? widget.template;
+    // 跨客户现场只复用逻辑服务和模板，避免默认指向另一个客户的主机。
+    _reuseHost = saved != null ||
+        widget.template == null ||
+        widget.deck.targets.any((t) =>
+            identical(t.service, widget.template) &&
+            t.stage.siteId == widget.stage.siteId);
+    _deploymentType = source?.template ?? 'static';
+    _verifyVersion = saved?.verifyVersion ?? false;
     // 参考其他环境时只复用登录入口，必须单独指定目标目录及可选的运维参数。
     final values = {
       'name': source?.name ?? '',
-      'host': source?.host ?? '',
-      'user': source?.user ?? '',
-      'port': (source?.port ?? 22).toString(),
+      'instanceName': saved?.instanceName ?? '',
+      'host': _reuseHost ? source?.host ?? '' : '',
+      'user': _reuseHost ? source?.user ?? '' : '',
+      'port': (_reuseHost ? source?.port ?? 22 : 22).toString(),
       'root': saved?.root ?? '',
       'unit': saved?.unit ?? '',
       'healthUrl': saved?.healthUrl ?? '',
@@ -108,23 +121,102 @@ class _ServiceFormState extends State<_ServiceForm> {
 
   String _value(String field) => _inputs[field]!.text.trim();
 
+  Future<void> _selectHost() async {
+    try {
+      final hosts =
+          ServerRepository(await SharedPreferences.getInstance()).load();
+      if (!mounted) return;
+      final chosen = await showDialog<ServerHost>(
+          context: context,
+          builder: (c) =>
+              SimpleDialog(title: const Text('从远程连接选择主机'), children: [
+                if (hosts.isEmpty)
+                  const Padding(
+                      padding: EdgeInsets.all(24),
+                      child: Text('请先在「远程连接」中添加主机。')),
+                for (final host in hosts)
+                  ListTile(
+                      title: Text(host.name),
+                      subtitle: Text(host.service.endpoint),
+                      onTap: () => Navigator.pop(c, host)),
+                TextButton(
+                    onPressed: () => Navigator.pop(c), child: const Text('取消')),
+              ]));
+      if (chosen == null || !mounted) return;
+      setState(() {
+        _inputs['host']!.text = chosen.host;
+        _inputs['port']!.text = chosen.port.toString();
+        _inputs['user']!.text = chosen.user;
+        _errors.clear();
+      });
+    } catch (_) {
+      if (mounted) setState(() => _errors['host'] = '无法读取连接库，请检查本机保存的主机');
+    }
+  }
+
   void _save() {
     final port = _value('port');
+    final name = widget.original?.name ?? _value('name');
+    final owner = widget.deck.projects
+        .where((p) => p.stages.any((s) => identical(s, widget.stage)))
+        .firstOrNull;
+    final logical = owner?.stages
+        .expand((s) => s.services)
+        .where((s) => s.name.toLowerCase() == name.toLowerCase())
+        .firstOrNull;
+    final original = widget.original;
+    var binding = original?.targetIdentity ?? '';
+    if (original != null &&
+        original.instanceName != _value('instanceName') &&
+        binding.isEmpty) {
+      binding = widget.deck.targets
+              .where((t) => identical(t.service, original))
+              .firstOrNull
+              ?.identity ??
+          '';
+    }
     final service = Service(
-      name: widget.original?.name ?? _value('name'),
+      id: original?.id ??
+          logical?.id ??
+          (widget.template?.name.toLowerCase() == name.toLowerCase()
+              ? widget.template!.id
+              : ''),
+      // 同一目标在另一台设备独立配置时可重建相同的实例标识。保存后冻结。
+      instanceId: original?.instanceId ?? '',
+      instanceName: _value('instanceName'),
+      template: _deploymentType,
+      targetIdentity: binding,
+      name: name,
       host: _host(_value('host')),
       user: _value('user'),
       port: int.tryParse(port) ?? 0,
       root: _value('root').replaceFirst(RegExp(r'/+$'), ''),
       unit: _value('unit'),
       healthUrl: _value('healthUrl'),
+      verifyVersion: _verifyVersion,
       logFile: _value('logFile'),
     );
     _errors.clear();
     final peers =
         widget.stage.services.where((s) => !identical(s, widget.original));
-    final nameError = labelError(service.name, peers.map((s) => s.name));
+    final sameName =
+        peers.where((s) => s.name.toLowerCase() == service.name.toLowerCase());
+    final nameError = labelError(service.name, const []);
     if (nameError != null) _errors['name'] = nameError;
+    if (logical != null && logical.name != name && original == null) {
+      _errors['name'] = '请与已有服务名称大小写一致：${logical.name}';
+    }
+    if (sameName.isNotEmpty &&
+        service.instanceName.isEmpty &&
+        (original == null || original.instanceName.isNotEmpty)) {
+      _errors['name'] = '名称已存在';
+      _errors['instanceName'] = '同名服务需填写不同的实例名称';
+    }
+    if (service.instanceName.isNotEmpty) {
+      final aliasError =
+          labelError(service.instanceName, sameName.map((s) => s.instanceName));
+      if (aliasError != null) _errors['instanceName'] = aliasError;
+    }
     if (!_validHost(service.host)) {
       _errors['host'] = '请输入 IP 地址或域名，不含协议和端口';
     }
@@ -144,7 +236,9 @@ class _ServiceFormState extends State<_ServiceForm> {
             .hasMatch(service.unit)) {
       _errors['unit'] = '请输入服务名称，不含空格或命令参数';
     }
-    if (service.healthUrl.isNotEmpty && !_validUrl(service.healthUrl)) {
+    if (_verifyVersion && service.healthUrl.isEmpty) {
+      _errors['healthUrl'] = '核验运行版本需要健康检查地址';
+    } else if (service.healthUrl.isNotEmpty && !_validUrl(service.healthUrl)) {
       _errors['healthUrl'] = '仅接受 HTTP(S) 地址，不能含账号、参数或片段';
     }
     if (service.logFile.isNotEmpty && !_validPath(service.logFile)) {
@@ -231,14 +325,46 @@ class _ServiceFormState extends State<_ServiceForm> {
                         style: theme.textTheme.titleLarge),
                     const SizedBox(height: 6),
                     Text(
-                      widget.stage.name +
+                      widget.stage.displayName +
                           (widget.template != null && !editing
-                              ? ' · 已带入连接信息，请指定本环境的独立目录。'
+                              ? _reuseHost
+                                  ? ' · 已带入连接信息，请指定本环境的独立目录。'
+                                  : ' · 跨现场仅复用服务名称和类型，请指定目标主机。'
                               : ' · 连接时再提供密码或私钥。'),
                       style: theme.textTheme.bodyMedium,
                     ),
                     const SizedBox(height: 20),
                     _field('name', '服务名称', enabled: !editing, hint: '例如 API'),
+                    _field('instanceName', '实例名称（可选）',
+                        hint: '例如 主节点、worker-02',
+                        helper: '同一环境的同名服务需要不同实例名称；名称仅用于区分主机实例。'),
+                    Padding(
+                      padding: const EdgeInsets.only(bottom: 16),
+                      child: DropdownButtonFormField<String>(
+                        key: const ValueKey('service.template'),
+                        value: _deploymentType,
+                        decoration: const InputDecoration(labelText: '部署类型'),
+                        items: const [
+                          DropdownMenuItem(
+                              value: 'static', child: Text('静态制品')),
+                          DropdownMenuItem(
+                              value: 'jar', child: Text('Java JAR')),
+                          DropdownMenuItem(
+                              value: 'quarkus', child: Text('Quarkus')),
+                          DropdownMenuItem(value: 'custom', child: Text('自定义')),
+                        ],
+                        onChanged: (value) {
+                          if (value != null) {
+                            setState(() => _deploymentType = value);
+                          }
+                        },
+                      ),
+                    ),
+                    if (!editing)
+                      TextButton.icon(
+                          onPressed: _selectHost,
+                          icon: const Icon(Icons.dns_outlined, size: 18),
+                          label: const Text('从远程连接选择主机')),
                     _field('host', 'SSH 主机',
                         hint: 'IP 地址或域名', keyboard: TextInputType.url),
                     Row(
@@ -262,7 +388,21 @@ class _ServiceFormState extends State<_ServiceForm> {
                     _field('healthUrl', '健康检查地址',
                         hint: 'http://localhost:8080/health',
                         keyboard: TextInputType.url,
-                        helper: '由目标主机访问，返回 2xx 视为就绪。'),
+                        helper: '由目标主机访问，要求返回 HTTP 2xx。'),
+                    SwitchListTile(
+                      key: const ValueKey('service.verifyVersion'),
+                      contentPadding: EdgeInsets.zero,
+                      title: const Text('核验运行版本'),
+                      subtitle: const Text(
+                          '服务端须在健康检查响应头 X-Release-Version 中返回与发布或回退版本完全相同的版本号。'
+                          '首次核验成功后，此目标将强制核验，无法关闭。其他设备需升级客户端后才能继续管理。'),
+                      value: _verifyVersion,
+                      onChanged: (value) => setState(() {
+                        _verifyVersion = value;
+                        _errors.remove('healthUrl');
+                      }),
+                    ),
+                    const SizedBox(height: 12),
                     _field('logFile', '日志文件',
                         hint: '/var/log/api.log',
                         helper: '留空时读取 systemd 日志，未绑定服务时显示发布历史。'),

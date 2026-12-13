@@ -3,6 +3,7 @@ package main
 import (
 	"archive/zip"
 	"bytes"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 )
 
 const (
+	coreExecutable     = "ReleaseDeckCore.exe"
 	zipMaxArchiveBytes = 512 << 20
 	zipMaxFileBytes    = 256 << 20
 	zipMaxTotalBytes   = 1 << 30
@@ -29,6 +31,7 @@ const (
 var zipRequiredFiles = [...]string{
 	"ReleaseDeck.exe",
 	"ReleaseDeckUpdate.exe",
+	coreExecutable,
 	"flutter_windows.dll",
 	"data/app.so",
 	"data/icudtl.dat",
@@ -48,9 +51,28 @@ type zipPlan struct {
 	dirs  []string
 }
 
+// 文件路径与 SHA-256 成对记录。目录路径以 / 结尾，空目录也必须一致。
+// ZIP 条目顺序和文件系统遍历顺序可能不同，比较前按相对路径排序。
+type treeManifest map[string][sha256.Size]byte
+
+func (tree treeManifest) digest() [sha256.Size]byte {
+	names := make([]string, 0, len(tree))
+	for name := range tree {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	h := sha256.New()
+	for _, name := range names {
+		fmt.Fprintf(h, "%d:%s:%x\n", len(name), name, tree[name])
+	}
+	var result [sha256.Size]byte
+	copy(result[:], h.Sum(nil))
+	return result
+}
+
 // unpack 只写调用方创建的私有空目录；失败后调用方不得使用该目录切换安装。
 // 不恢复 ZIP 的 ACL、时间、NTFS extra 或权限，避免将重解析属性带入安装树。
-func unpack(src io.ReaderAt, size int64, dest string) (result error) {
+func unpack(src io.ReaderAt, size int64, dest string, expected treeManifest) (result error) {
 	if src == nil || size <= 0 || size > zipMaxArchiveBytes {
 		return errors.New("更新压缩包大小无效")
 	}
@@ -122,6 +144,7 @@ func unpack(src io.ReaderAt, size int64, dest string) (result error) {
 			return fmt.Errorf("无法排他创建更新目录: %w", err)
 		}
 		created = append(created, local)
+		expected[name+"/"] = [sha256.Size]byte{}
 	}
 	buffer := make([]byte, 64<<10)
 	for _, entry := range plan.files {
@@ -135,9 +158,12 @@ func unpack(src io.ReaderAt, size int64, dest string) (result error) {
 			return fmt.Errorf("无法排他创建更新文件: %w", err)
 		}
 		created = append(created, local)
-		if err := zipCopyFile(out, entry, buffer); err != nil {
+		// 以验签快照的解压流建立基准，不能把写完后才读回的暂存文件当成原文。
+		hash := sha256.New()
+		if err := zipCopyFile(out, entry, buffer, hash); err != nil {
 			return err
 		}
+		expected[entry.Name] = [sha256.Size]byte(hash.Sum(nil))
 	}
 	return nil
 }
@@ -206,7 +232,11 @@ func zipPreflightDirectory(src io.ReaderAt, size int64) error {
 // Windows 的去重等重解析标签可能没有 ModeSymlink，仍须检查底层属性位。
 // FileInfo.Sys 在 Windows 返回带 FileAttributes 的结构，反射让本文件也可在 Linux 回归。
 func zipPlainDirectory(info os.FileInfo) bool {
-	if info == nil || info.Mode().Type() != os.ModeDir {
+	return plainEntry(info, os.ModeDir)
+}
+
+func plainEntry(info os.FileInfo, kind os.FileMode) bool {
+	if info == nil || info.Mode().Type() != kind {
 		return false
 	}
 	value := reflect.ValueOf(info.Sys())
@@ -235,7 +265,7 @@ func zipCheckParents(root *os.Root, name string) error {
 	return nil
 }
 
-func zipCopyFile(out *os.File, entry *zip.File, buffer []byte) (result error) {
+func zipCopyFile(out *os.File, entry *zip.File, buffer []byte, hash io.Writer) (result error) {
 	defer func() { result = errors.Join(result, out.Close()) }()
 	stream, err := entry.Open()
 	if err != nil {
@@ -244,7 +274,7 @@ func zipCopyFile(out *os.File, entry *zip.File, buffer []byte) (result error) {
 	defer stream.Close()
 	// 多读一字节检测伪造长度；读到 EOF 才能完成 archive/zip 的 CRC 校验。
 	digest := crc32.NewIEEE()
-	written, err := io.CopyBuffer(io.MultiWriter(out, digest), io.LimitReader(stream, int64(entry.UncompressedSize64)+1), buffer)
+	written, err := io.CopyBuffer(io.MultiWriter(out, digest, hash), io.LimitReader(stream, int64(entry.UncompressedSize64)+1), buffer)
 	// 标准库对部分声明 CRC=0 的旧式 ZIP 不比较 CRC，此处始终独立核验。
 	if err != nil || written != int64(entry.UncompressedSize64) || digest.Sum32() != entry.CRC32 {
 		return errors.New("更新文件长度或 CRC 校验失败")
@@ -340,7 +370,7 @@ func zipAllowed(name string, dir bool) bool {
 	if strings.HasPrefix(name, "data/") {
 		return true
 	}
-	return !dir && (name == "ReleaseDeck.exe" || name == "ReleaseDeckUpdate.exe" || name == "flutter_windows.dll")
+	return !dir && (name == "ReleaseDeck.exe" || name == "ReleaseDeckUpdate.exe" || name == coreExecutable || name == "flutter_windows.dll")
 }
 
 func zipValidName(name string) error {

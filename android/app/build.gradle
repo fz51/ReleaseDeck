@@ -45,7 +45,8 @@ android {
         applicationId "dev.releasedeck.app"
         // You can update the following values to match your application needs.
         // For more information, see: https://docs.flutter.dev/deployment/android#reviewing-the-gradle-build-configuration.
-        minSdkVersion flutter.minSdkVersion
+        // Android cgo requires API 21, including the 32-bit ARM build.
+        minSdkVersion Math.max(21, flutter.minSdkVersion as int)
         targetSdkVersion flutter.targetSdkVersion
         versionCode flutterVersionCode.toInteger()
         versionName flutterVersionName
@@ -61,6 +62,45 @@ android {
 
 flutter {
     source '../..'
+}
+
+// Keep native outputs separate for each build type. Flutter passes target-platform
+// for single-ABI builds; the helper also mirrors Flutter's debug emulator ABIs.
+def goCore = rootProject.file('../core')
+def goBuilder = rootProject.file('go-core/main.go')
+def platforms = project.findProperty('target-platform') ?: 'android-arm,android-arm64,android-x64'
+def localEngine = project.hasProperty('local-engine-repo')
+android.buildTypes.all { type ->
+    def mode = type.name
+    def suffix = mode.capitalize()
+    def jni = layout.buildDirectory.dir("generated/releaseDeckCore/$mode/jniLibs")
+    def nativeBuild = tasks.register("build${suffix}ReleaseDeckCore", Exec) {
+        workingDir goCore
+        inputs.file(goBuilder)
+        inputs.files(fileTree(goCore) { include '**/*.go', 'go.mod', 'go.sum', 'vendor/**' })
+        inputs.property('platforms', platforms)
+        outputs.dir(jni)
+        // Let Go's build cache track changes to the installed compiler and NDK.
+        outputs.upToDateWhen { false }
+        environment 'GOWORK', 'off'
+        environment 'GOTOOLCHAIN', 'local'
+        environment 'GOPROXY', 'off'
+        environment 'GONOPROXY', 'none'
+        environment 'GOSUMDB', 'sum.golang.org'
+        environment 'GOENV', 'off'
+        environment 'GOFLAGS', ''
+        doFirst {
+            def ndk = new File(android.sdkDirectory, "ndk/${android.ndkVersion}")
+            commandLine 'go', 'run', '-mod=vendor', goBuilder.absolutePath,
+                    '-ndk', ndk.absolutePath, '-output', jni.get().asFile.absolutePath,
+                    '-api', android.defaultConfig.minSdkVersion.apiLevel.toString(),
+                    '-platforms', platforms, "-emulators=${mode == 'debug' && !localEngine}"
+        }
+    }
+    android.sourceSets.getByName(mode).jniLibs.srcDir(jni)
+    tasks.matching { it.name == "merge${suffix}JniLibFolders" }.configureEach {
+        dependsOn nativeBuild
+    }
 }
 
 dependencies {}

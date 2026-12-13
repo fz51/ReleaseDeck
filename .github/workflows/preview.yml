@@ -42,6 +42,16 @@ jobs:
           channel: stable
       - run: flutter pub get
       - run: flutter analyze
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
+      - name: 验证 Go 本地核心、桌面协议和嵌入接口
+        run: |
+          go -C core test -mod=vendor -count=1 ./...
+          go -C core vet -mod=vendor ./...
+          go test -count=1 android/go-core/main.go android/go-core/main_test.go
+          python3 tools/prepare_core.py
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -51,10 +61,6 @@ jobs:
         run: RELEASEDECK_SSH_TEST_PYTHON="$(command -v python3)" flutter test
       - name: 测试部署执行器
         run: python3 -m unittest discover -s test -p 'test_*.py'
-      - uses: actions/setup-go@v6
-        with:
-          go-version: 'stable'
-          cache: false
       - name: 验证更新器签名、暂存、恢复与异常路径
         run: go -C tools/winupdate test -count=1 -v ./...
       - name: 选择本次构建目标
@@ -112,6 +118,10 @@ jobs:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.x'
+          cache: false
       - uses: actions/setup-java@v5
         if: matrix.target == 'android'
         with:
@@ -154,6 +164,7 @@ jobs:
         run: |
           # 仅使用本次运行生成的 Android 调试签名。
           flutter config --jdk-dir "$JAVA_HOME"
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;23.1.7779620"
           flutter build apk --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           cp build/app/outputs/flutter-apk/app-release.apk "$ARTIFACT"
 
@@ -163,11 +174,6 @@ jobs:
           flutter build linux --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
           tar -czf "$ARTIFACT" -C build/linux/x64/release bundle
 
-      - uses: actions/setup-go@v6
-        if: matrix.target == 'windows'
-        with:
-          go-version: 'stable'
-          cache: false
       - name: 生成 Windows 桌面包
         if: matrix.target == 'windows'
         shell: pwsh
