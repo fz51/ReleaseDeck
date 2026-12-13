@@ -1,9 +1,11 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import 'mac_update.dart';
 import 'updates.dart';
 import 'windows_installer.dart';
 
@@ -15,10 +17,17 @@ class UpdateController extends ChangeNotifier {
       {required this.currentTag,
       ReleaseUpdates? updates,
       WindowsInstaller? installer,
+      MacUpdate? macUpdate,
+      this.allowRestart,
       String? previousTag,
       bool previousFailure = false})
       : _updates = updates ?? ReleaseUpdates(),
+        mac = macUpdate ?? MacUpdate(),
         _installer = installer ?? const WindowsInstaller() {
+    if (mac.supported) {
+      mac.addListener(_macChanged);
+      unawaited(mac.refresh(currentTag));
+    }
     if (previousFailure) {
       notice = '上次检查未成功，请重新检查。';
     }
@@ -29,6 +38,13 @@ class UpdateController extends ChangeNotifier {
   }
 
   final String currentTag;
+  final MacUpdate mac;
+  final bool Function()? allowRestart;
+  bool get safeToRestart => allowRestart?.call() ?? true;
+  void _macChanged() {
+    if (!_disposed) notifyListeners();
+  }
+
   final ReleaseUpdates _updates;
   final WindowsInstaller _installer;
   bool installing = false;
@@ -60,7 +76,12 @@ class UpdateController extends ChangeNotifier {
   bool get available => _info?.available == true || _reminder != null;
   String? get latestTag => _info?.tag ?? _reminder;
   bool get _busy =>
-      checking || choosing || downloading || verifying || installing;
+      checking ||
+      choosing ||
+      downloading ||
+      verifying ||
+      installing ||
+      mac.active;
   Uri get _page =>
       _info?.page ?? Uri.parse('https://github.com/fz51/ReleaseDeck/releases');
 
@@ -81,7 +102,7 @@ class UpdateController extends ChangeNotifier {
     }
   }
 
-  Future<void> check() async {
+  Future<void> check({bool Function()? installOnQuit}) async {
     if (_disposed || _busy) return;
     _reset();
     checking = true;
@@ -100,9 +121,15 @@ class UpdateController extends ChangeNotifier {
       final status =
           windows ? await _installer.readiness() : InstallerStatus.unsupported;
       if (_cancelCheck) return;
+      await mac.refresh(currentTag);
+      if (_cancelCheck || _disposed) return;
       _info = info;
       _reminder = null;
       _installerStatus = status;
+      if (info.macCandidate && mac.trusted && installOnQuit?.call() == true) {
+        checking = false;
+        await mac.begin(currentTag, info);
+      }
     } catch (e) {
       deferred = e is UpdateFailure && e.deferred;
       _failed(e);
@@ -230,6 +257,36 @@ class UpdateController extends ChangeNotifier {
     }
   }
 
+  Future<void> confirmMac({
+    required bool restart,
+    required Future<bool> Function() confirm,
+    required bool Function() allowed,
+  }) async {
+    final info = _info;
+    bool eligible() =>
+        !_disposed &&
+        allowed() &&
+        mac.trusted &&
+        info == _info &&
+        (restart
+            ? mac.prepared && safeToRestart
+            : !mac.active && info?.macCandidate == true);
+    if (installing || checking || info == null || !eligible()) return;
+    installing = true;
+    notifyListeners();
+    try {
+      if (!await confirm() || !eligible()) return;
+      if (restart) {
+        await mac.restart();
+      } else {
+        await mac.begin(currentTag, info);
+      }
+    } finally {
+      installing = false;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
   void cancel() {
     if (checking) _cancelCheck = true;
     if (checking || downloading || verifying) _updates.cancel();
@@ -239,6 +296,8 @@ class UpdateController extends ChangeNotifier {
   void dispose() {
     _disposed = true;
     cancel();
+    mac.removeListener(_macChanged);
+    mac.dispose();
     super.dispose();
   }
 }
@@ -254,7 +313,10 @@ class UpdatePanel extends StatelessWidget {
   final bool Function()? canInstall;
 
   Future<void> _install(BuildContext context) => controller.install(
-      allowed: () => context.mounted && canInstall?.call() == true,
+      allowed: () =>
+          context.mounted &&
+          controller.safeToRestart &&
+          canInstall?.call() == true,
       confirm: () async =>
           await showDialog<bool>(
               context: context,
@@ -288,6 +350,29 @@ class UpdatePanel extends StatelessWidget {
     }
   }
 
+  Future<void> _macAction(BuildContext context, bool restart) =>
+      controller.confirmMac(
+          restart: restart,
+          allowed: () => context.mounted && canInstall?.call() == true,
+          confirm: () async =>
+              await showDialog<bool>(
+                  context: context,
+                  barrierDismissible: false,
+                  builder: (d) => AlertDialog(
+                          title: Text(restart ? '现在安装并重启？' : '下载并在退出时更新？'),
+                          content: Text(restart
+                              ? '将退出 ReleaseDeck 并安装 ${controller.latestTag}。未保存的设置会丢失，请先保存。'
+                              : '将验证 ${controller.latestTag} 的发行清单和安装包。准备好后，正常退出时会自动安装，也可以在这里取消或选择立即重启。'),
+                          actions: [
+                            TextButton(
+                                onPressed: () => Navigator.pop(d, false),
+                                child: const Text('取消')),
+                            FilledButton(
+                                onPressed: () => Navigator.pop(d, true),
+                                child: Text(restart ? '确认重启' : '确认下载并更新')),
+                          ])) ??
+              false);
+
   String _guide() {
     if (Platform.isWindows && !controller.windows) {
       return '自动安装仅支持 Windows x64。请在官方发布页核对系统架构和可用版本。';
@@ -296,14 +381,12 @@ class UpdatePanel extends StatelessWidget {
     if (Platform.isAndroid) {
       return '请从官方发布页下载 APK，核对 SHA-256 后手动安装。预览版签名可能不同，卸载会清除本机配置。';
     }
-    if (Platform.isMacOS) {
-      return '请从官方发布页下载 macOS 压缩包，用 shasum -a 256 核对 SHA256SUMS 后解压。预览版未公证。';
-    }
     return '此版本没有可直接校验的本机更新包，请查看官方发布页。';
   }
 
   String? _status(double percent) {
     final c = controller;
+    if (c.mac.message != null) return c.mac.message;
     if (c.installing) return '正在准备可信安装…';
     if (c.verifying) return '正在复核本地更新包…';
     if (c.checking) return '正在检查更新…';
@@ -365,8 +448,11 @@ class UpdatePanel extends StatelessWidget {
         final info = c._info;
         final colors = Theme.of(context).colorScheme;
         final percent = c.downloading ? c._received / info!.size! : 0.0;
-        final active =
-            c.checking || c.downloading || c.installing || c.verifying;
+        final active = c.checking ||
+            c.downloading ||
+            c.installing ||
+            c.verifying ||
+            (c.mac.active && !c.mac.prepared);
         final status = _status(percent);
         final secondary = TextStyle(
             fontSize: 13, height: 1.5, color: colors.onSurfaceVariant);
@@ -376,13 +462,17 @@ class UpdatePanel extends StatelessWidget {
               if (status != null) ...[
                 Row(children: [
                   Icon(
-                      c.available && c.savedPath == null
-                          ? Icons.system_update_alt_rounded
-                          : active
-                              ? Icons.sync_rounded
-                              : Icons.check_circle_outline_rounded,
+                      c.mac.failed
+                          ? Icons.error_outline
+                          : c.mac.prepared
+                              ? Icons.verified_outlined
+                              : c.available && c.savedPath == null
+                                  ? Icons.system_update_alt_rounded
+                                  : active
+                                      ? Icons.sync_rounded
+                                      : Icons.check_circle_outline_rounded,
                       size: 19,
-                      color: colors.primary),
+                      color: c.mac.failed ? colors.error : colors.primary),
                   const SizedBox(width: 8),
                   Expanded(
                       child: Text(status,
@@ -394,7 +484,7 @@ class UpdatePanel extends StatelessWidget {
                 LinearProgressIndicator(
                     value: c.downloading && c._received > 0 && percent < 1
                         ? percent
-                        : null),
+                        : c.mac.progress),
                 const SizedBox(height: 12),
               ],
               if ((c.error != null && c.error != c._installerStatus?.problem) ||
@@ -404,12 +494,24 @@ class UpdatePanel extends StatelessWidget {
               if (c.notice != null) Text(c.notice!, style: secondary),
               if (c.savedPath != null)
                 SelectableText(c.savedPath!, style: secondary),
+              if (c.mac.supported && c.mac.problem != null)
+                Text(c.mac.problem!, style: secondary),
+              if ((c.canInstall || c.mac.prepared) && !c.safeToRestart)
+                Text('有远程会话或直传任务，请先结束并关闭对应标签再重启。', style: secondary),
               if (c.available && info != null) ...[
                 if (info.canDownload && c.savedPath == null)
                   Text(
                       '${info.fileName}  ·  ${(info.size! / 1048576).toStringAsFixed(1)} MB',
                       style: secondary),
-                if (c.windows)
+                if (c.mac.supported) ...[
+                  if (!info.macCandidate)
+                    Text('该发行缺少有效的 Mac 安装包、SHA256SUMS 或同版签名清单，无法自动安装。',
+                        style: secondary)
+                  else if (!c.mac.active && c.mac.trusted)
+                    Text(
+                        'Mac 更新 · ${(info.size! / 1048576).toStringAsFixed(1)} MB · 安装前验证发行签名',
+                        style: secondary),
+                ] else if (c.windows)
                   _windowsGuide(info, secondary)
                 else if (info.canDownload)
                   Text('验证通过后请退出应用，解压到新目录。不会自动安装或覆盖现有文件。', style: secondary)
@@ -421,7 +523,21 @@ class UpdatePanel extends StatelessWidget {
                   runSpacing: 6,
                   crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    if (active && !c.installing)
+                    if (c.mac.active) ...[
+                      if (c.mac.prepared)
+                        FilledButton.icon(
+                            onPressed: c.safeToRestart &&
+                                    !c.installing &&
+                                    canInstall?.call() == true
+                                ? () => _macAction(context, true)
+                                : null,
+                            icon: const Icon(Icons.restart_alt),
+                            label: const Text('安装并重启')),
+                      if (c.mac.canCancel && !c.installing)
+                        OutlinedButton(
+                            onPressed: c.mac.cancel,
+                            child: const Text('取消本次更新')),
+                    ] else if (active && !c.installing)
                       OutlinedButton(
                           onPressed: c.cancel,
                           child: Text(c.checking
@@ -430,11 +546,20 @@ class UpdatePanel extends StatelessWidget {
                                   ? '取消复核'
                                   : '取消下载'))
                     else if (!c.choosing && !c.installing) ...[
-                      if (c.canInstall)
+                      if (info?.macCandidate == true && c.mac.trusted)
                         FilledButton.icon(
                             onPressed: canInstall?.call() == true
-                                ? () => _install(context)
+                                ? () => _macAction(context, false)
                                 : null,
+                            icon: const Icon(Icons.system_update_alt_rounded,
+                                size: 18),
+                            label: const Text('下载并在退出时更新')),
+                      if (c.canInstall)
+                        FilledButton.icon(
+                            onPressed:
+                                c.safeToRestart && canInstall?.call() == true
+                                    ? () => _install(context)
+                                    : null,
                             icon: const Icon(Icons.install_desktop_rounded,
                                 size: 18),
                             label: const Text('退出并安装')),

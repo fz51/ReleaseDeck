@@ -30,6 +30,8 @@ target 'Runner' do
   use_frameworks!
   use_modular_headers!
 
+  # Pin the upstream universal binary and its SHA-256, including the installer XPC.
+  pod 'Sparkle', :podspec => 'Sparkle.podspec.json'
   flutter_install_all_macos_pods File.dirname(File.realpath(__FILE__))
   target 'RunnerTests' do
     inherit! :search_paths

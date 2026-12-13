@@ -3,21 +3,26 @@ PODS:
   - shared_preferences_foundation (0.0.1):
     - Flutter
     - FlutterMacOS
+  - Sparkle (2.10.1)
 
 DEPENDENCIES:
   - FlutterMacOS (from `Flutter/ephemeral`)
   - shared_preferences_foundation (from `Flutter/ephemeral/.symlinks/plugins/shared_preferences_foundation/darwin`)
+  - Sparkle (from `Sparkle.podspec.json`)
 
 EXTERNAL SOURCES:
   FlutterMacOS:
     :path: Flutter/ephemeral
   shared_preferences_foundation:
     :path: Flutter/ephemeral/.symlinks/plugins/shared_preferences_foundation/darwin
+  Sparkle:
+    :podspec: Sparkle.podspec.json
 
 SPEC CHECKSUMS:
   FlutterMacOS: 8f6f14fa908a6fb3fba0cd85dbd81ec4b251fb24
   shared_preferences_foundation: 9e1978ff2562383bd5676f64ec4e9aa8fa06a6f7
+  Sparkle: c5bb14d492f2e9bbba58e056bfff1a0718096776
 
-PODFILE CHECKSUM: 1888651be91a8ad58692c1add9ce24279fd4e950
+PODFILE CHECKSUM: 7e9addcf800d09289f5276f796f88ceb0b3a0a0c
 
 COCOAPODS: 1.17.0

@@ -38,6 +38,26 @@ class MainFlutterWindow: NSWindow {
       }
     }
 
+    let updater = RDUpdater()
+    let updates = FlutterMethodChannel(
+      name: "dev.releasedeck.app/macos-update",
+      binaryMessenger: flutterViewController.engine.binaryMessenger)
+    updates.setMethodCallHandler { call, reply in
+      switch call.method {
+      case "readiness":
+        let tag = call.arguments as? String ?? ""
+        DispatchQueue.global(qos: .userInitiated).async {
+          let status = updater.readiness(tag)
+          DispatchQueue.main.async { reply(status) }
+        }
+      case "begin": reply(updater.begin(call.arguments as? [String: Any] ?? [:]))
+      case "snapshot": reply(updater.snapshot())
+      case "cancel": reply(updater.cancel())
+      case "restart": reply(updater.restart())
+      default: reply(FlutterMethodNotImplemented)
+      }
+    }
+
     super.awakeFromNib()
   }
 }

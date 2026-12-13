@@ -15,7 +15,11 @@ class Preferences {
   final ThemeMode theme;
   final String project, projectId, stage, stageId, service, instanceId;
   final int textPercent, terminalFontSize;
-  final bool showHiddenRemote, autoCheck, dailyCheck, recovered;
+  final bool showHiddenRemote,
+      autoCheck,
+      dailyCheck,
+      macInstallOnQuit,
+      recovered;
   final int sessionMinutes, preflightParallelism;
   final int _storageReserveMiB;
 
@@ -40,6 +44,7 @@ class Preferences {
     this.showHiddenRemote = true,
     this.autoCheck = true,
     this.dailyCheck = false,
+    this.macInstallOnQuit = false,
     this.recovered = false,
     this.sessionMinutes = 10,
     int preflightParallelism = 1,
@@ -66,6 +71,7 @@ class Preferences {
       'terminalFontSize': terminalFontSize,
       if (!showHiddenRemote) 'showHiddenRemote': false,
       'autoCheck': autoCheck,
+      if (autoCheck && macInstallOnQuit) 'macInstallOnQuit': true,
       if (autoCheck && dailyCheck) 'dailyCheck': true,
       'sessionMinutes': sessionMinutes,
       if (preflightParallelism != 1)
@@ -101,6 +107,8 @@ class Preferences {
       // 旧版本默认显示全部条目。仅显式保存的布尔值 false 隐藏点文件。
       showHiddenRemote: json['showHiddenRemote'] != false,
       autoCheck: json['autoCheck'] == true,
+      macInstallOnQuit:
+          json['autoCheck'] == true && json['macInstallOnQuit'] == true,
       dailyCheck: json['autoCheck'] == true && json['dailyCheck'] == true,
       sessionMinutes: const [0, 2, 5, 10].contains(minutes) ? minutes : 0,
       preflightParallelism: parallelism is int ? parallelism : 1,

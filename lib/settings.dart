@@ -28,6 +28,7 @@ class _SettingsPageState extends State<SettingsPage> {
   late ThemeMode theme = widget.initial.theme;
   late bool automatic = widget.initial.autoCheck;
   late bool daily = widget.initial.dailyCheck;
+  late bool onQuit = widget.initial.macInstallOnQuit;
   late int minutes = widget.initial.sessionMinutes;
   late int preflightParallelism = widget.initial.preflightParallelism;
   late int? storageReserveMiB =
@@ -76,6 +77,7 @@ class _SettingsPageState extends State<SettingsPage> {
         theme: theme,
         autoCheck: automatic,
         dailyCheck: automatic && daily,
+        macInstallOnQuit: automatic && onQuit,
         sessionMinutes: minutes,
         preflightParallelism: preflightParallelism,
         storageReserveMiB: reserve,
@@ -381,14 +383,18 @@ class _SettingsPageState extends State<SettingsPage> {
                                 SwitchListTile.adaptive(
                                     contentPadding: EdgeInsets.zero,
                                     title: const Text('启动时自动检查更新'),
-                                    subtitle: const Text(
-                                        '每天最多一次，仅向 GitHub 查询公开发行信息。不会自动安装。'),
+                                    subtitle: Text(widget.updates.mac.supported
+                                        ? '每天最多一次，向 GitHub 查询公开发行信息。'
+                                        : '每天最多一次，仅向 GitHub 查询公开发行信息。不会自动安装。'),
                                     value: automatic,
                                     onChanged: busy
                                         ? null
                                         : (v) => setState(() {
                                               automatic = v;
-                                              if (!v) daily = false;
+                                              if (!v) {
+                                                daily = false;
+                                                onQuit = false;
+                                              }
                                             })),
                                 if (automatic)
                                   SwitchListTile.adaptive(
@@ -400,6 +406,21 @@ class _SettingsPageState extends State<SettingsPage> {
                                       onChanged: busy
                                           ? null
                                           : (v) => setState(() => daily = v)),
+                                if (automatic &&
+                                    widget.updates.mac.supported &&
+                                    (widget.updates.mac.trusted || onQuit))
+                                  SwitchListTile.adaptive(
+                                      contentPadding: EdgeInsets.zero,
+                                      title: const Text('退出时自动安装 Mac 更新'),
+                                      subtitle: Text(widget.updates.mac.active
+                                          ? '本次更新已开始。要停止本次安装，请在下方取消更新。'
+                                          : '自动检查发现新版本后下载并验签，正常退出时安装，不主动中断工作。保存后生效。'),
+                                      value: onQuit,
+                                      onChanged: busy ||
+                                              (!onQuit &&
+                                                  !widget.updates.mac.trusted)
+                                          ? null
+                                          : (v) => setState(() => onQuit = v)),
                                 AnimatedBuilder(
                                     animation: widget.updates,
                                     builder: (context, _) {

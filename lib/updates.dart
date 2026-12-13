@@ -14,6 +14,7 @@ import 'transport_failure.dart';
 const _repo = 'https://github.com/fz51/ReleaseDeck';
 const _api = 'https://api.github.com/repos/fz51/ReleaseDeck/releases';
 const _packages = {
+  'macos': 'ReleaseDeck-macos.zip',
   'linux': 'ReleaseDeck-linux-x64.tar.gz',
   'windows': 'ReleaseDeck-windows-x64.zip',
 };
@@ -127,14 +128,25 @@ class _Asset {
 final class UpdateInfo {
   final String tag;
   final bool available;
-  final _Asset? _package, _sums, _signature;
+  final _Asset? _package, _sums, _signature, _macFeed;
   const UpdateInfo._(this.tag, this.available, this._package, this._sums,
-      [this._signature]);
+      [this._signature, this._macFeed]);
 
   Uri get page => Uri.parse('$_repo/releases/tag/$tag');
   String? get fileName => _package?.url.pathSegments.last;
   int? get size => _package?.size;
-  bool get canDownload => available && _package != null && _sums != null;
+  bool get canDownload =>
+      available &&
+      _package != null &&
+      _sums != null &&
+      fileName != _packages['macos'];
+  // Sparkle verifies both the signed XML and archive. These metadata checks
+  // only make a release eligible for that check.
+  bool get macCandidate =>
+      available &&
+      fileName == _packages['macos'] &&
+      _sums != null &&
+      _macFeed != null;
   // 只表示存在符合要求的附件，不能据此认定签名有效。
   bool get hasSignature => _signature != null;
 }
@@ -142,6 +154,7 @@ final class UpdateInfo {
 String _platform() => switch (Abi.current()) {
       Abi.linuxX64 => 'linux',
       Abi.windowsX64 => 'windows',
+      Abi.macosX64 || Abi.macosArm64 => 'macos',
       _ => 'other',
     };
 
@@ -212,7 +225,8 @@ class ReleaseUpdates {
           first['id'] != release['id'] ||
           selected._package?.identity != other._package?.identity ||
           selected._sums?.identity != other._sums?.identity ||
-          selected._signature?.identity != other._signature?.identity) {
+          selected._signature?.identity != other._signature?.identity ||
+          selected._macFeed?.identity != other._macFeed?.identity) {
         throw const UpdateFailure('最高版本的发布记录有冲突，已停止更新。请稍后重新检查或查看官方发布页。');
       }
     }
@@ -237,7 +251,10 @@ class ReleaseUpdates {
         newer,
         package,
         _Asset.find(assets, tag, 'SHA256SUMS', 64 * 1024),
-        signature?.size == 64 ? signature : null);
+        signature?.size == 64 ? signature : null,
+        name == _packages['macos']
+            ? _Asset.find(assets, tag, 'ReleaseDeck-macos.xml', 128 * 1024)
+            : null);
   }
 
   /// Windows 更新程序另行用内置公钥验签。这里只读取同一版本的二进制签名，

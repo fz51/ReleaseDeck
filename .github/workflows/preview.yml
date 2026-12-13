@@ -25,6 +25,19 @@ env:
   FLUTTER_VERSION: '3.16.9'
 
 jobs:
+  mac-update:
+    # Run the isolated signing/upgrade test on its own machine. No keys,
+    # customer data or test bundles are shared with the packaging matrix.
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          ref: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && startsWith(github.head_ref, 'verify/') && github.event.pull_request.head.sha || github.sha }}
+      - name: 验证沙箱内 Mac 签名更新、退出安装、重启、保留设置及拒绝篡改
+        run: python3 -B tools/mac_update_e2e.py
+
   verify:
     runs-on: ubuntu-22.04
     timeout-minutes: 45
@@ -264,7 +277,15 @@ jobs:
         if: matrix.target == 'macos'
         run: |
           flutter build macos --release "--dart-define=RELEASEDECK_TAG=$APP_TAG" "--dart-define=RELEASEDECK_BUILD=$BUILD_REF"
-          ditto -c -k --keepParent build/macos/Build/Products/Release/ReleaseDeck.app "$ARTIFACT"
+          app=build/macos/Build/Products/Release/ReleaseDeck.app
+          framework="$app/Contents/Frameworks/Sparkle.framework/Versions/B"
+          test -x "$framework/Sparkle"
+          test -x "$framework/XPCServices/Installer.xpc/Contents/MacOS/Installer"
+          test -x "$framework/Autoupdate"
+          test -x "$framework/Updater.app/Contents/MacOS/Updater"
+          # Preview builds must never inherit test keys.
+          ! /usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$app/Contents/Info.plist" >/dev/null 2>&1 || exit 1
+          ditto -c -k --keepParent "$app" "$ARTIFACT"
 
       - name: 生成 iOS 模拟器包
         if: matrix.target == 'ios'
@@ -309,7 +330,7 @@ jobs:
           PY
 
   prerelease:
-    needs: [verify, preview]
+    needs: [verify, preview, mac-update]
     # 分支构建只保留附件。标签构建也必须等全部平台验证成功后才能公开发布。
     if: >-
       success() && needs.verify.result == 'success' && needs.preview.result == 'success' &&

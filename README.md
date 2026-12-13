@@ -12,7 +12,7 @@ ReleaseDeck 是给开发和运维人员使用的本地优先发布客户端。�
 
 **日常操作**　可在[远端配置编辑器](docs/project-release.md#编辑远端配置副本)中查看逐行差异，把改动另存为同目录的私有 `.draft` 副本，保留原件。文件直传追加多件时，可以核对重名项再只加入无冲突文件。导入、导出和存取版本库时可查看已复制字节数，落盘复核结束前可取消。在「项目任务记录」按服务、实例或版本追查多批次结果，从异常实例回到原任务核对。宽屏按列对照目标与上次观察，Ctrl+F 或 ⌘F 聚焦搜索，Esc 清空检索。SFTP 只读预览支持搜索和复查后复制当前行。下载时可用[可信 SHA-256](docs/project-release.md#按摘要下载远端文件)核对文件，单件传输显示速度和剩余时间估算。文件直传保留本页最近 20 次收发记录，可定位收件目录、重新核验原件并加入待发列表。详见[操作与数据边界](docs/project-release.md#跨批次排障与交接)。
 
-**首次升级**　从 preview-3 或更早版本迁移时，请在 GitHub Releases 手动下载新预览包。新版设置页显示实际发行版本与构建标识。当前未启用签名自动安装，请保留旧程序和配置。详见[验收范围](docs/project-release.md)和[Windows 更新与恢复](docs/windows-update.md)。
+**首次升级**　从 preview-3 或更早版本迁移时，请在 GitHub Releases 手动下载新预览包。新版设置页显示实际发行版本与构建标识。当前未启用签名自动安装，请保留旧程序和配置。详见[验收范围](docs/project-release.md)、[Mac 签名更新](docs/macos-update.md)和[Windows 更新与恢复](docs/windows-update.md)。
 
 [下载已发布的预览版](https://github.com/fz51/ReleaseDeck/releases) · [平台安装与构建](docs/build.md) · [Linux 主机接入和故障恢复](docs/runner.md) · [云端验证](https://github.com/fz51/ReleaseDeck/actions)
 

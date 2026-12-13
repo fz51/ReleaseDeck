@@ -223,6 +223,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     checkedAt = last.at;
     updates = UpdateController(
         currentTag: comparisonTag,
+        allowRestart: () => mounted && !busy && !_hasWork,
         updates: widget.app.updates,
         previousTag: checkedAt == null ? null : last.tag,
         previousFailure: checkedAt != null && last.failed)
@@ -240,11 +241,21 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
         if (checkedAt == null ||
             DateTime.now().difference(checkedAt!).inHours >= 24 ||
             checkedAt!.isAfter(DateTime.now())) {
-          unawaited(updates.check());
+          unawaited(updates.check(installOnQuit: _installOnQuit));
         }
       });
     }
   }
+
+  bool _installOnQuit() =>
+      mounted &&
+      _foreground &&
+      !busy &&
+      !inSettings &&
+      !widget.preferences.recovered &&
+      widget.preferences.autoCheck &&
+      widget.preferences.macInstallOnQuit &&
+      ModalRoute.of(context)?.isCurrent == true;
 
   bool get _daily =>
       widget.app.checkOnLaunch &&
@@ -291,7 +302,8 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
         updates.savedPath != null ||
         updates.notice != null ||
         updates.installing) return;
-    if (busy ||
+    if (updates.mac.active ||
+        busy ||
         inSettings ||
         updates.downloading ||
         updates.checking ||
@@ -301,7 +313,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
       return;
     }
     final before = checkedAt;
-    await updates.check();
+    await updates.check(installOnQuit: _installOnQuit);
     // 限流或本地推迟不能造成零延迟重试，也不能刷新上次成功检查的时间。
     if (mounted && checkedAt == before && nextUpdate == null) {
       _scheduleUpdate(defer: const Duration(hours: 1));
