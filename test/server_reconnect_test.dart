@@ -6,6 +6,7 @@ import 'package:releasedeck/auth.dart';
 import 'package:releasedeck/deck.dart';
 import 'package:releasedeck/interactive_terminal.dart';
 import 'package:releasedeck/server_connection.dart';
+import 'package:releasedeck/preferences.dart';
 import 'package:releasedeck/server_workspace.dart';
 import 'package:releasedeck/terminal_channel.dart';
 import 'package:releasedeck/transport.dart';
@@ -107,8 +108,10 @@ void main() {
         isEmpty);
   }
 
-  Future<void> connect(WidgetTester t, String typed) async {
+  Future<void> connect(WidgetTester t, String typed,
+      {bool remember = false}) async {
     await ask(t);
+    if (remember) await tap(t, key('auth.remember'));
     await t.enterText(find.byType(TextField).last, typed);
     await t.tap(find.text('连接'));
     await t.pump();
@@ -116,7 +119,8 @@ void main() {
     await t.pump();
   }
 
-  Future<(_Transport, ServerRepository)> open(WidgetTester t) async {
+  Future<(_Transport, ServerRepository)> open(WidgetTester t,
+      {bool remember = false, int minutes = 10}) async {
     SharedPreferences.setMockInitialValues({});
     final prefs = await SharedPreferences.getInstance();
     final repository = ServerRepository(prefs);
@@ -125,16 +129,111 @@ void main() {
       await repository.trust(host.service.pinKey, 'pin');
     }
     final transport = _Transport();
-    await t.pumpWidget(MaterialApp(
-        home: ServerWorkspace(store: DeckStore(prefs), transport: transport)));
+    final store = DeckStore(prefs);
+    await store.savePreferences(Preferences(sessionMinutes: minutes));
+    await t.pumpWidget(
+        MaterialApp(home: ServerWorkspace(store: store, transport: transport)));
     await t.pumpAndSettle();
-    await connect(t, 'first-secret');
+    await connect(t, 'first-secret', remember: remember);
     await t.pumpAndSettle();
     return (transport, repository);
   }
 
   LiveTerminal live(WidgetTester t) =>
       t.widget<InteractiveTerminal>(find.byType(InteractiveTerminal)).live;
+
+  testWidgets('勾选后仅同一标签能重连，仍核对指纹，固定时限不会因重连续期', (t) async {
+    final (transport, repo) = await open(t, remember: true, minutes: 2);
+    expect(key('server.forgetPassword'), findsOneWidget);
+    expect(
+        repo.preferences.getKeys().any(
+            (k) => repo.preferences.get(k).toString().contains('first-secret')),
+        isFalse);
+    await tap(t, key('sessions.add'));
+    await ask(t);
+    expect(t.widget<CheckboxListTile>(key('auth.remember')).value, isFalse);
+    await tap(t, find.text('取消'));
+    await tap(t, key('sessions.select.1'));
+    transport.channels.single.end.complete();
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 70));
+    expect(transport.calls, hasLength(1));
+    await tap(t, key('server.connect'));
+    expect(transport.calls,
+        [('a.test', 'first-secret'), ('a.test', 'first-secret')]);
+    expect(transport.checks, hasLength(2));
+    transport.channels.last.end.complete();
+    await t.pumpAndSettle();
+    await t.pump(const Duration(seconds: 52));
+    await ask(t);
+    await tap(t, find.text('取消'));
+    expect(transport.calls, hasLength(2));
+  });
+
+  for (final event in [
+    '忘记密码',
+    '转入后台',
+    '清除会话',
+    '更改时限',
+    '同指纹重新信任',
+    '主机变更后还原',
+    '握手失败'
+  ]) {
+    testWidgets('已记住密码 · $event 后不能沿用', (t) async {
+      final (transport, repo) = await open(t, remember: true);
+      final store =
+          t.widget<ServerWorkspace>(find.byType(ServerWorkspace)).store;
+      transport.channels.single.end.complete();
+      await t.pumpAndSettle();
+      expect(key('server.forgetPassword'), findsOneWidget);
+      switch (event) {
+        case '忘记密码':
+          await tap(t, key('server.forgetPassword'));
+        case '转入后台':
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.hidden);
+          t.binding.handleAppLifecycleStateChanged(AppLifecycleState.resumed);
+        case '清除会话':
+          store.forgetRemotePasswords();
+        case '更改时限':
+          await store.savePreferences(const Preferences(sessionMinutes: 2));
+          await store.savePreferences(const Preferences(sessionMinutes: 10));
+        case '同指纹重新信任':
+          await repo.forget(_a.service.pinKey);
+          await repo.trust(_a.service.pinKey, 'pin');
+        case '主机变更后还原':
+          await repo.save([_b]);
+          await repo.save([_a, _b]);
+        case '握手失败':
+          transport.fingerprint = 'wrong';
+          await tap(t, key('server.connect'));
+          expect(transport.channels, hasLength(1));
+      }
+      await t.pumpAndSettle();
+      expect(key('server.forgetPassword'), findsNothing);
+      await ask(t);
+      await tap(t, find.text('取消'));
+      expect(transport.calls, hasLength(event == '握手失败' ? 2 : 1));
+    });
+  }
+
+  testWidgets('禁用缓存和切换到私钥均不提供记住密码选项', (t) async {
+    final (transport, _) = await open(t, minutes: 0);
+    transport.channels.single.end.complete();
+    await t.pumpAndSettle();
+    await ask(t);
+    expect(key('auth.remember'), findsNothing);
+    expect(find.textContaining('每次重连都需输入'), findsOneWidget);
+    await tap(t, find.text('取消'));
+    final store = t.widget<ServerWorkspace>(find.byType(ServerWorkspace)).store;
+    await store.savePreferences(const Preferences(sessionMinutes: 5));
+    await ask(t);
+    await tap(t, key('auth.remember'));
+    await tap(t, find.text('私钥'));
+    expect(key('auth.remember'), findsNothing);
+    await tap(t, find.text('密码'));
+    expect(t.widget<CheckboxListTile>(key('auth.remember')).value, isFalse);
+    await tap(t, find.text('取消'));
+  });
 
   for (final size in [const Size(360, 740), const Size(1250, 800)]) {
     testWidgets('$size 非前台标签断线后用户须主动重新授权，其他终端继续工作且不重发输入', (t) async {

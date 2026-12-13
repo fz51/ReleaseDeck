@@ -678,8 +678,17 @@ class DeckStore {
     }
   }
 
-  Future<void> savePreferences(Preferences value) =>
-      _write(_options, jsonEncode(value));
+  // 只通知各标签丢弃自己的临时密码，不传递任何认证材料。
+  final _forgetRemote = StreamController<void>.broadcast(sync: true);
+  Stream<void> get remotePasswordResets => _forgetRemote.stream;
+  void forgetRemotePasswords() => _forgetRemote.add(null);
+
+  Future<void> savePreferences(Preferences value) async {
+    final changed = preferences().sessionMinutes != value.sessionMinutes;
+    await _write(_options, jsonEncode(value));
+    if (changed) forgetRemotePasswords();
+  }
+
   // 只缓存时间、公开标签和失败标记。下载时必须再次从 GitHub 取回元数据。
   ({DateTime? at, String? tag, bool failed}) get lastAttempt {
     final raw = _prefs.get(_checked);

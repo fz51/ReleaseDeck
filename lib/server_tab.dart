@@ -6,17 +6,20 @@ import 'deck.dart';
 class ServerTab {
   final int id;
   final Service? initial;
+  final Target? source;
   final GlobalKey labelKey = GlobalKey();
   String name = '', endpoint = '';
   bool askingForAuth = false,
       connecting = false,
       connected = false,
       transferring = false,
-      disconnected = false;
+      disconnected = false,
+      remembered = false,
+      retired = false;
   int? terminalGeneration;
   // 工作区在下一帧更新前冻结旧端，不持有认证材料或 SSH 对象。
   VoidCallback? suspendInput;
-  ServerTab(this.id, this.initial);
+  ServerTab(this.id, this.initial, {this.source});
   bool get live => connecting || connected || transferring;
   String get caption => name.isEmpty ? '会话 $id' : name;
 }
@@ -46,12 +49,16 @@ class ServerTabScope extends InheritedWidget {
       bool transferring,
       {bool disconnected = false,
       bool askingForAuth = false,
+      bool remembered = false,
+      bool retired = false,
       int? terminalGeneration,
       VoidCallback? suspendInput}) {
     tab.suspendInput = suspendInput;
     if (name == tab.name &&
         endpoint == tab.endpoint &&
         connecting == tab.connecting &&
+        remembered == tab.remembered &&
+        retired == tab.retired &&
         askingForAuth == tab.askingForAuth &&
         connected == tab.connected &&
         transferring == tab.transferring &&
@@ -62,6 +69,8 @@ class ServerTabScope extends InheritedWidget {
     tab.endpoint = endpoint;
     tab.connecting = connecting;
     tab.askingForAuth = askingForAuth;
+    tab.remembered = remembered;
+    tab.retired = retired;
     tab.connected = connected;
     tab.transferring = transferring;
     tab.disconnected = disconnected;

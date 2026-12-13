@@ -51,15 +51,18 @@ Future<T?> _show<T>(
         : prompt.show<T>(context, builder);
 
 Future<Auth?> askAuth(BuildContext context, Service service,
-    {TargetPrompt? prompt}) {
-  return _show<Auth>(
-      context, prompt, (_) => _AuthDialog(service, prompt?.target));
+    {TargetPrompt? prompt, int? rememberMinutes, VoidCallback? onRemember}) {
+  return _show<Auth>(context, prompt,
+      (_) => _AuthDialog(service, prompt?.target, rememberMinutes, onRemember));
 }
 
 class _AuthDialog extends StatefulWidget {
   final Service service;
   final Target? target;
-  const _AuthDialog(this.service, this.target);
+  final int? rememberMinutes;
+  final VoidCallback? onRemember;
+  const _AuthDialog(
+      this.service, this.target, this.rememberMinutes, this.onRemember);
 
   @override
   State<_AuthDialog> createState() => _AuthDialogState();
@@ -67,7 +70,7 @@ class _AuthDialog extends StatefulWidget {
 
 class _AuthDialogState extends State<_AuthDialog> with WidgetsBindingObserver {
   final _password = TextEditingController();
-  bool _useKey = false;
+  bool _useKey = false, _remember = false;
   String? _privateKey;
   String? _error;
   bool _reading = false, _fromFile = false;
@@ -100,6 +103,7 @@ class _AuthDialogState extends State<_AuthDialog> with WidgetsBindingObserver {
   void _reset() {
     _generation++;
     _reading = false;
+    _remember = false;
     _password.clear();
     _privateKey = null;
     _error = null;
@@ -169,6 +173,7 @@ class _AuthDialogState extends State<_AuthDialog> with WidgetsBindingObserver {
     }
     // 密码首尾空格也可能是有效字符，按原值交给传输层。
     final auth = Auth(_password.text, privateKey: _privateKey);
+    if (!_useKey && _remember) widget.onRemember?.call();
     _reset();
     Navigator.of(context).pop(auth);
   }
@@ -288,8 +293,24 @@ class _AuthDialogState extends State<_AuthDialog> with WidgetsBindingObserver {
               ),
             ),
             const SizedBox(height: 12),
-            Text(_useKey ? '私钥仅在内存中使用。粘贴前请留意系统剪贴板同步。' : '凭据仅在本次会话中暂存，可在主界面清除。',
-                style: theme.textTheme.bodySmall),
+            if (!_useKey && widget.rememberMinutes != null)
+              if (widget.rememberMinutes! > 0)
+                CheckboxListTile(
+                  key: const ValueKey('auth.remember'),
+                  contentPadding: EdgeInsets.zero,
+                  controlAffinity: ListTileControlAffinity.leading,
+                  title: Text('在此标签记住密码 ${widget.rememberMinutes} 分钟'),
+                  subtitle: const Text('仅在内存中用于手动重连此账号。关闭标签或应用进入后台后清除。'),
+                  value: _remember,
+                  onChanged: (v) => setState(() => _remember = v == true),
+                )
+              else
+                Text('每次重连都需输入密码。可在设置的「登录会话」中调整。',
+                    style: theme.textTheme.bodySmall)
+            else
+              Text(
+                  _useKey ? '私钥仅在内存中使用。粘贴前请留意系统剪贴板同步。' : '凭据仅在本次会话中暂存，可在主界面清除。',
+                  style: theme.textTheme.bodySmall),
           ],
         ),
       ),

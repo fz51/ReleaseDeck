@@ -119,6 +119,68 @@ void main() {
     });
   }
 
+  for (final size in [desktop, const Size(350, 700)]) {
+    testWidgets('$size 切换常驻工具标签不重建、不串输入，关闭后丢弃草稿', (t) async {
+      final ssh = TestTransport();
+      await setup(t, size, const Deck(), ssh);
+      Finder id(String key) => find.byKey(ValueKey(key));
+      await _press(t, id('work.remote'));
+      final first = t.state(find.byType(ServerPage));
+      await _press(t, id('sessions.add'));
+      final second = t.state(find.byType(ServerPage));
+      await _press(t, id('work.direct'));
+      await _press(t, id('direct.textMode'));
+      await t.enterText(id('direct.textInput'), 'local-only-draft');
+      final page = t.state(find.byType(DirectPage));
+      await _press(t, id('work.remote'));
+      expect(t.state(find.byType(ServerPage)), same(second));
+      expect(id('direct.textInput'), findsNothing);
+      await _press(t, id('sessions.select.1'));
+      expect(t.state(find.byType(ServerPage)), same(first));
+      await t.binding.handlePopRoute();
+      await t.pumpAndSettle();
+      expect(find.text('新建项目'), findsOneWidget);
+      await _press(t, id('work.direct'));
+      expect(t.state(find.byType(DirectPage)), same(page));
+      expect(find.text('local-only-draft'), findsOneWidget);
+      await _press(t, id('direct.closeTab'));
+      await _press(t, find.text('取消'));
+      expect(find.text('local-only-draft'), findsOneWidget);
+      await _press(t, id('direct.closeTab'));
+      await _press(t, find.text('停止并关闭'));
+      expect(page.mounted, isFalse);
+      await _press(t, id('work.direct'));
+      expect(find.text('local-only-draft'), findsNothing);
+      expect(id('direct.pick'), findsOneWidget);
+      await _press(t, id('work.remote'));
+      expect(t.state(find.byType(ServerPage)), same(first));
+      await _press(t, id('sessions.close.2'));
+      await _press(t, id('sessions.close.1'));
+      expect(first.mounted, isFalse);
+      expect(second.mounted, isFalse);
+      _noConnection(ssh);
+    });
+  }
+
+  testWidgets('快捷键在三处切换，不把工作台按键传给隐藏页面', (t) async {
+    await setup(t, desktop, const Deck(), TestTransport());
+    Future<void> select(LogicalKeyboardKey digit, {bool mac = false}) async {
+      final modifier =
+          mac ? LogicalKeyboardKey.metaLeft : LogicalKeyboardKey.controlLeft;
+      await t.sendKeyDownEvent(modifier);
+      await t.sendKeyEvent(digit);
+      await t.sendKeyUpEvent(modifier);
+      await t.pumpAndSettle();
+    }
+
+    await select(LogicalKeyboardKey.digit2);
+    expect(find.byType(ServerPage), findsOneWidget);
+    await select(LogicalKeyboardKey.digit3, mac: true);
+    expect(find.byType(DirectPage), findsOneWidget);
+    await select(LogicalKeyboardKey.digit1);
+    expect(find.text('新建项目'), findsOneWidget);
+  });
+
   testWidgets('桌面快捷键按项目上下文打开页面，子页面快捷键不会穿透到工作台', (t) async {
     final ssh = TestTransport();
     await setup(t, desktop, const Deck(), ssh);

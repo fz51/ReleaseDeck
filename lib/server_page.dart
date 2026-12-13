@@ -43,7 +43,7 @@ import 'server_bookmarks.dart';
 import 'server_bookmarks_widgets.dart';
 import 'transport.dart';
 
-/// 与项目发布完全分离的手动服务器会话；退出页面即关闭连接并清空输出。
+/// 与项目发布隔离的手动服务器会话。关闭会话标签即断开并清空输出。
 class ServerPage extends StatefulWidget {
   const ServerPage(
       {super.key,
@@ -219,6 +219,9 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) _forgetPassword();
     _visible = state == AppLifecycleState.resumed;
     if (!_visible) {
       _permissionEpoch++;
@@ -246,7 +249,68 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
   ServerRepository? _repository;
   List<ServerHost> _saved = [], _hosts = [];
   String? _selected, _error;
-  // 只记住本标签上次已连通的目标，不保留认证、命令或终端实例。
+  // 断线标记本身不含凭据。密码只由本标签在用户勾选后短时持有。
+  late final StreamSubscription<void> _passwordResets;
+  ({
+    String id,
+    String endpoint,
+    String pin,
+    String password,
+    int minutes,
+    DateTime since
+  })? _password;
+  Timer? _timeout;
+  int _passwordEpoch = 0;
+
+  void _forgetPassword() {
+    _passwordEpoch++;
+    _timeout?.cancel();
+    _timeout = null;
+    if (_password != null) setState(() => _password = null);
+  }
+
+  void _rememberPassword(
+      ServerHost host, String pin, String password, int minutes) {
+    _forgetPassword();
+    _password = (
+      id: host.id,
+      endpoint: host.service.endpoint,
+      pin: pin,
+      password: password,
+      minutes: minutes,
+      since: DateTime.now()
+    );
+    _timeout = Timer(Duration(minutes: minutes), _forgetPassword);
+  }
+
+  // 名称或地址相同都不足以授权。重连要复核主机定义、账号、两处指纹和时限。
+  bool _passwordValid() {
+    final saved = _password;
+    final host = _host;
+    final repo = _repository;
+    if (saved == null || host == null || repo == null) return false;
+    try {
+      final elapsed = DateTime.now().difference(saved.since);
+      final key = host.service.pinKey;
+      final project = widget.store.load().pins[key], local = repo.pins[key];
+      return !elapsed.isNegative &&
+          elapsed < Duration(minutes: saved.minutes) &&
+          saved.minutes == widget.store.preferences().sessionMinutes &&
+          host.id == saved.id &&
+          host.service.endpoint == saved.endpoint &&
+          (project ?? local) == saved.pin &&
+          (local == null || local == saved.pin) &&
+          _stillDefined(host, repo);
+    } catch (_) {
+      return false;
+    }
+  }
+
+  void _recheckAuthorization() {
+    if (_password != null && !_passwordValid()) _forgetPassword();
+    _checkSessionTrust();
+  }
+
   (String, String)? _disconnected;
   bool _mustSelect = false;
   bool get _canReconnect => _disconnected != null && _session == null;
@@ -352,6 +416,7 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
     }
     if (!active || _route?.isCurrent == false) _targetEpoch++;
     if (!active && _foreground) {
+      _terminal?.enableInput(false);
       _permissionEpoch++;
       if (_transferCancel?.beforePublish != null) _transferCancel?.cancel();
     }
@@ -408,7 +473,9 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
-    _projectChanges = DeckStore.changes.listen((_) => _checkSessionTrust());
+    _passwordResets =
+        widget.store.remotePasswordResets.listen((_) => _forgetPassword());
+    _projectChanges = DeckStore.changes.listen((_) => _recheckAuthorization());
     if (_source != null) {
       _watchSource =
           Timer.periodic(const Duration(seconds: 2), (_) => _pollSource());
@@ -422,10 +489,11 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
         _firstTrustGeneration = null;
         return;
       }
+      _forgetPassword();
       _revokeSession();
     });
-    _definitions =
-        ServerRepository.definitionChanges.listen((_) => _checkSessionTrust());
+    _definitions = ServerRepository.definitionChanges
+        .listen((_) => _recheckAuthorization());
     final state = WidgetsBinding.instance.lifecycleState;
     _visible = state == null || state == AppLifecycleState.resumed;
     unawaited(_load());
@@ -545,6 +613,7 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
   }
 
   void _disconnect({String? reason, bool preserveLogCursor = true}) {
+    if (!preserveLogCursor) _forgetPassword();
     _closePreview();
     _batchAvailable?.value = false;
     final target = _host;
@@ -623,6 +692,9 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
     if (prompt != null) {
       WidgetsBinding.instance.addPostFrameCallback((_) => prompt.invalidate());
     }
+    _timeout?.cancel();
+    _password = null;
+    unawaited(_passwordResets.cancel());
     unawaited(_projectChanges?.cancel());
     unawaited(_revocations.cancel());
     unawaited(_definitions.cancel());
@@ -834,11 +906,16 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
         host == null ||
         repository == null) return;
     if (!_currentDefinitions()) return;
+    if (_password != null && !_passwordValid()) _forgetPassword();
+    final reuse = _password != null;
+    final epoch = _passwordEpoch;
+    final minutes = widget.store.preferences().sessionMinutes;
+    var remember = false;
     final generation = ++_generation;
     final cancellation = _cancellation = ServerCancellation();
     setState(() {
       _connecting = true;
-      _askingGeneration = generation;
+      _askingGeneration = reuse ? null : generation;
       _error = null;
     });
     var changed = false, targetChanged = false;
@@ -875,12 +952,27 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
 
     try {
       _sessionPin = widget.store.load().pins[key] ?? repository.pins[key];
-      final auth = await askAuth(context, host.service, prompt: _prompt);
-      if (auth == null || !current() || !_foreground || !_visible) return;
+      final provided = reuse
+          ? null
+          : await askAuth(context, host.service,
+              prompt: _prompt,
+              rememberMinutes: minutes,
+              onRemember: () => remember = true);
+      if ((provided == null && !reuse) ||
+          !current() ||
+          !_foreground ||
+          !_visible) {
+        return;
+      }
       setState(() => _askingGeneration = null);
       await repository.preferences.reload();
       if (!current() || !_foreground || !_visible) return;
       checkTarget();
+      if (reuse && (epoch != _passwordEpoch || !_passwordValid())) {
+        throw const TransportFailure('临时密码已失效，请重新输入。');
+      }
+      final auth = provided ?? Auth(_password!.password);
+
       if (_sessionPin != null && !matches(_sessionPin!)) {
         throw const TransportFailure('主机信任已变化。');
       }
@@ -983,6 +1075,13 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
       }
       _session = session;
       _sessionPin = pin;
+      if (remember &&
+          minutes > 0 &&
+          epoch == _passwordEpoch &&
+          auth.privateKey == null &&
+          minutes == widget.store.preferences().sessionMinutes) {
+        _rememberPassword(host, pin, auth.password, minutes);
+      }
       pending = null;
       _disconnected = null;
       if (serverHasTerminal(session) && session is TerminalChannel) {
@@ -1051,6 +1150,7 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
       });
     } catch (error) {
       if (current()) {
+        _forgetPassword();
         final reason = changed
             ? '主机指纹已改变或信任记录不一致，连接已拒绝。请通过可信渠道核实。'
             : error is TransportFailure
@@ -1096,6 +1196,7 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
       await _repository!.save(next);
       if (!mounted) return;
       _mustSelect = false;
+      _forgetPassword();
       if (_disconnected != (host.id, host.service.endpoint)) {
         _disconnected = null;
         _logs.invalidate();
@@ -2849,6 +2950,8 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
         connected,
         _transferBusy,
         disconnected: _canReconnect,
+        remembered: _password != null,
+        retired: _retired,
         askingForAuth: _awaitingCredentials,
         suspendInput: _freezeInput,
         terminalGeneration: _terminal?.open == true &&
@@ -2932,11 +3035,17 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
         expanded: _expanded,
         fontSize: widget.store.preferences().terminalFontSize,
         onExpand: () => setState(() => _expanded = !_expanded));
+    Widget forgetPassword() => TextButton.icon(
+        key: const ValueKey('server.forgetPassword'),
+        onPressed: _connecting ? null : _forgetPassword,
+        icon: const Icon(Icons.key_off_outlined, size: 18),
+        label: const Text('忘记密码'));
+
     Widget modes() => Wrap(spacing: 8, runSpacing: 8, children: [
           if (!hasShell && hasFiles) const Chip(label: Text('仅 SFTP')),
           if (hasShell && !hasFiles) const Chip(label: Text('仅终端')),
           for (final (tab, title) in [
-            if (hasShell) (0, '终端'),
+            if (hasShell && hasFiles) (0, '终端'),
             if (hasFiles) ...[(1, '文件'), (2, '日志')],
             if (hasFiles && session is ServerOverviewSession) (3, '概况')
           ])
@@ -2960,6 +3069,9 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
                           unawaited(_browse());
                         }
                       }),
+          if (_password != null &&
+              (source != null || (showTerminal && !split && terminal != null)))
+            forgetPassword(),
           if (allowSplit)
             FilterChip(
               key: const ValueKey('server.split'),
@@ -3094,7 +3206,9 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
                       key: const ValueKey('server.disconnected'),
                       style: Theme.of(context).textTheme.titleMedium),
                   const SizedBox(height: 6),
-                  const Text('重新连接需再次认证并核对主机指纹。终端输入和输出已清空，不会重发命令或自动读取文件。'),
+                  Text(_password == null
+                      ? '重新连接需再次认证并核对主机指纹。终端输入和输出已清空，不会重发命令或自动读取文件。'
+                      : '点「重新连接」将使用此标签的临时密码，仍会核对主机指纹。不会重发命令或自动读取文件。'),
                   const SizedBox(height: 16),
                 ] else if (!connected && source == null) ...[
                   const Text('独立服务器会话',
@@ -3174,6 +3288,7 @@ class _ServerPageState extends State<ServerPage> with WidgetsBindingObserver {
                                   key: const ValueKey('server.cancel-opening'),
                                   onPressed: _cancelOpening,
                                   child: const Text('取消连接')),
+                            if (_password != null) forgetPassword(),
                             if (_hosts.length > 1)
                               TextButton.icon(
                                   key: const ValueKey('server.search'),

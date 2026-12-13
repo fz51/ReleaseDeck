@@ -339,6 +339,9 @@ class _SettingsPageState extends State<SettingsPage> {
                                         : (v) => setState(() => minutes = v!)),
                                 const SizedBox(height: 12),
                                 const Text('口令和私钥只在内存中使用。更改时限后会清除当前凭据。'),
+                                const SizedBox(height: 6),
+                                const Text(
+                                    '远程连接可在登录时勾选记住密码。时限从首次连接成功起算，仅供原标签手动重连，不因重连续期。'),
                                 const SizedBox(height: 20),
                                 DropdownButtonFormField<int>(
                                   key: const ValueKey(

@@ -4,6 +4,7 @@ import 'package:flutter/services.dart';
 import 'package:xterm/xterm.dart';
 import 'dialogs.dart';
 import 'server_tab.dart';
+import 'work_tabs.dart';
 import 'preferences.dart';
 import 'terminal_channel.dart';
 import 'terminal_search.dart';
@@ -658,6 +659,7 @@ class _InteractiveTerminalState extends State<InteractiveTerminal> {
                                       focusNode: _focus,
                                       shortcuts: const {
                                         ...sessionKeys,
+                                        ...workAreaKeys,
                                         SingleActivator(LogicalKeyboardKey.keyF,
                                             control: true,
                                             shift: true): _FindIntent(),

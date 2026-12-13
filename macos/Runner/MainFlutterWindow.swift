@@ -14,7 +14,8 @@ class MainFlutterWindow: NSWindow {
     let files = FlutterMethodChannel(
       name: "dev.releasedeck.app/files", binaryMessenger: flutterViewController.engine.binaryMessenger)
     files.setMethodCallHandler { [weak self] call, result in
-      guard call.method == "pickFile" else {
+      let transfer = call.method == "pickTransferFiles"
+      guard call.method == "pickFile" || transfer else {
         result(FlutterMethodNotImplemented)
         return
       }
@@ -26,10 +27,14 @@ class MainFlutterWindow: NSWindow {
       let panel = NSOpenPanel()
       panel.canChooseDirectories = false
       panel.canChooseFiles = true
-      panel.allowsMultipleSelection = false
+      panel.allowsMultipleSelection = transfer && (call.arguments as? Bool == true)
       panel.beginSheetModal(for: window) { response in
         // 用户主动取消时不产生错误，也不保留文件访问书签。
-        result(response == .OK ? panel.url?.path : nil)
+        if transfer {
+          result(response == .OK ? panel.urls.map { $0.path } : nil)
+        } else {
+          result(response == .OK ? panel.url?.path : nil)
+        }
       }
     }
 

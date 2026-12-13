@@ -23,14 +23,22 @@ part 'direct_progress_widgets.dart';
 part 'direct_folder_widgets.dart';
 part 'direct_text_widgets.dart';
 
-/// 每次配对只传一批文件，离开页面即停止。配对码和接收请求不写入偏好。
+// 标签栏只接收状态和数量，不持有路径、文件名、配对凭据或消息正文。
+typedef DirectStatus = ({String label, bool attention, bool dirty});
+
+/// 每次配对只传一批文件，关闭标签才清空。配对码和接收请求不写入偏好。
 class DirectPage extends StatefulWidget {
   const DirectPage(
       {super.key,
+      this.onHome,
+      this.onClose,
+      this.onStatus,
       this.createTransfer = DirectTransfer.new,
       this.createNearby = NearbyTransfer.new,
       this.discover = NearbyTransfer.discover,
       this.addresses = DirectTransfer.addresses});
+  final VoidCallback? onHome, onClose;
+  final ValueChanged<DirectStatus>? onStatus;
   final DirectTransfer Function() createTransfer;
   final NearbyTransfer Function() createNearby;
   final Stream<List<NearbyPeer>> Function() discover;
@@ -69,7 +77,66 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
   // 当次发送索引只映射到点击发送时的快照。旧回执不参与新的一次配对。
   List<_Selected> _sending = const [];
   Iterable<_Selected> get _pending => selected.where((item) => item.pending);
-  DirectProgress? meter;
+  DirectProgress? _meter;
+  DirectProgress? get meter => _meter;
+  set meter(DirectProgress? value) {
+    _meter = value;
+    if (widget.onStatus != null) value?.addListener(_report);
+  }
+
+  DirectStatus? _last;
+  bool get _dirty =>
+      locked ||
+      selected.isNotEmpty ||
+      _history.isNotEmpty ||
+      _textValue != null ||
+      _draft.text.isNotEmpty ||
+      _code.text.isNotEmpty ||
+      browsing != null;
+  void _report() {
+    if (!mounted || widget.onStatus == null) return;
+    final pending =
+        answer != null || verification != null || _textDecision != null;
+    final progress = meter;
+    final label = pending
+        ? '待确认'
+        : transfer != null
+            ? progress != null && progress.started && progress.total > 0
+                ? progress.transferred >= progress.total
+                    ? '核验中'
+                    : '${progress.transferred * 100 ~/ progress.total}%'
+                : pairing != null
+                    ? '待配对'
+                    : '进行中'
+            : choosing
+                ? '准备中'
+                : error != null
+                    ? '需处理'
+                    : result != null
+                        ? _outcome
+                        : _pending.isNotEmpty
+                            ? '待发 ${_pending.length}'
+                            : '';
+    final next =
+        (label: label, attention: pending || error != null, dirty: _dirty);
+    if (_last == next) return;
+    _last = next;
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _last == next) widget.onStatus?.call(next);
+    });
+    WidgetsBinding.instance.ensureVisualUpdate();
+  }
+
+  Future<void> _closeTab() async {
+    if (choosing || finding) return;
+    if (_dirty &&
+        !await confirm(
+            context, '关闭直传标签', '将停止当前传输并清空本页待发队列、文字和记录。已经保存的文件会保留。', '停止并关闭')) {
+      return;
+    }
+    if (mounted) widget.onClose?.call();
+  }
+
   String? _destination, _savedLocation;
   List<InternetAddress> interfaces = [];
   InternetAddress? address;
@@ -81,6 +148,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
   bool _reviewNames = false;
 
   String? pairing, error, result;
+  String _outcome = '';
   String? digits;
   Completer<bool>? verification;
   StreamSubscription<List<NearbyPeer>>? browsing;
@@ -97,6 +165,8 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _draft.addListener(_report);
+    _code.addListener(_report);
   }
 
   @override
@@ -254,6 +324,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
     _clear();
     old?.cancel();
     setState(() {
+      _outcome = '已取消';
       result = message;
       error = null;
     });
@@ -262,6 +333,8 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _draft.removeListener(_report);
+    _code.removeListener(_report);
     final old = transfer;
     _clear();
     old?.cancel();
@@ -393,6 +466,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
         setState(() {
           if (_abortFolder && (error == null || error == '已取消打包。')) {
             error = null;
+            _outcome = '已取消';
             result = '已取消打包，未加入待发。';
           }
           choosing = _abortFolder = false;
@@ -522,6 +596,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
       selected.add(source);
       _lastSent = const [];
       _pruneSnapshots();
+      _outcome = '待发送';
       result = '已加入待发。请重新配对，发送前将核对原文件内容。';
     } on TransferFailure catch (e) {
       error = e.message;
@@ -582,11 +657,13 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
       }
 
       if (Platform.isMacOS) {
-        // 原生沙箱面板仅能选一个文件，允许再次点击添加到同一批。
-        final picked = await selectArtifact(context, null);
-        if (picked == null) return;
-        final file = File(picked.path);
-        add(file, await file.length());
+        // 只读取系统面板授权的本批文件，不保留书签，也不扩大沙箱权限。
+        final paths = await pickMacTransferFiles(single: replace != null);
+        if (!mounted || paths.isEmpty) return;
+        for (final path in paths) {
+          final file = File(path);
+          add(file, await file.length());
+        }
       } else {
         final picked = await FilePicker.platform.pickFiles(
             allowMultiple: replace == null,
@@ -836,6 +913,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
       final value = await session.receivedText;
       if (_current(session)) {
         _textValue = value;
+        _outcome = '已接收';
         result = '文字已接收，SHA-256 校验通过。';
       }
       return;
@@ -854,6 +932,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
     }
     if (_current(session)) {
       _eraseText();
+      _outcome = '已发送';
       result = '对方已确认接收并校验文字。';
     }
   }
@@ -928,6 +1007,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
         if (_current(session)) {
           _savedLocation = _destination;
           _recordFiles(saved: files.length);
+          _outcome = '已接收';
           result = files.length == 1
               ? '接收完成，已校验 SHA-256。\n${files.single.uri.pathSegments.last}'
               : meter!.report('接收完成，已逐项校验 SHA-256。',
@@ -955,6 +1035,7 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
               onProgress: progress, onSaved: saved);
         }
         if (_current(session)) {
+          _outcome = '已发送';
           result = files.length == 1
               ? '已发送  ${_sending.single.name}'
               : meter!.report('发送完成。', receiving: false, saved: files.length);
@@ -1529,19 +1610,32 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    _report();
     return Scaffold(
-        appBar: AppBar(title: const Text('局域网直传'), actions: [
-          if (!_textMode)
-            IconButton(
-                key: const ValueKey('direct.history'),
-                tooltip: '本页文件收发记录',
-                onPressed: locked ? null : _openHistory,
-                icon: Badge.count(
-                    count: _history.length,
-                    isLabelVisible: _history.isNotEmpty,
-                    child: const Icon(Icons.history))),
-          const SizedBox(width: 6)
-        ]),
+        appBar: AppBar(
+            leading: widget.onHome == null
+                ? null
+                : BackButton(onPressed: widget.onHome),
+            toolbarHeight: widget.onHome == null ? null : 46,
+            title: const Text('局域网直传'),
+            actions: [
+              if (!_textMode)
+                IconButton(
+                    key: const ValueKey('direct.history'),
+                    tooltip: '本页文件收发记录',
+                    onPressed: locked ? null : _openHistory,
+                    icon: Badge.count(
+                        count: _history.length,
+                        isLabelVisible: _history.isNotEmpty,
+                        child: const Icon(Icons.history))),
+              if (widget.onClose != null)
+                IconButton(
+                    key: const ValueKey('direct.closeTab'),
+                    tooltip: '关闭直传并清空本页',
+                    onPressed: choosing || finding ? null : _closeTab,
+                    icon: const Icon(Icons.close)),
+              const SizedBox(width: 6)
+            ]),
         body: SafeArea(
             child: Align(
                 alignment: Alignment.topCenter,
@@ -1618,7 +1712,10 @@ class _DirectPageState extends State<DirectPage> with WidgetsBindingObserver {
                                             _sendForm(),
                                         ]))),
                             const SizedBox(height: 12),
-                            Text('请保持两端页面打开。离开页面将停止当前传输，配对码只应提供给可信设备。',
+                            Text(
+                                widget.onHome == null
+                                    ? '请保持两端页面打开。离开页面将停止当前传输，配对码只应提供给可信设备。'
+                                    : '传输中可切换到远程或工作台，请保持应用在前台。切换时停止附近发现和未确认的附近配对。配对码只给可信设备。',
                                 style: TextStyle(
                                     fontSize: 13,
                                     color: colors.onSurfaceVariant,

@@ -20,6 +20,7 @@ import 'settings.dart';
 import 'update_panel.dart';
 import 'updates.dart';
 import 'workbench.dart';
+import 'work_tabs.dart';
 import 'transport.dart';
 
 Future<void> main() async {
@@ -354,22 +355,80 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     select(pos, index, service < 0 ? 0 : service);
   }
 
-  Future<void> remote([Target? source]) async {
-    if (busy || ModalRoute.of(context)?.isCurrent != true) return;
-    credentials.clear();
-    await Navigator.of(context).push<void>(MaterialPageRoute(
-        builder: (_) =>
-            ServerWorkspace(store: widget.app.store, source: source)));
-    if (!mounted || target == null) return;
-    // 终端中可能做过改动，离开后必须再次读取版本与修订。
-    credentials.clear();
-    select(pi, ei, si);
+  WorkArea _area = WorkArea.dashboard;
+  bool _hasRemote = false, _hasDirect = false, _confirmingExit = false;
+  Target? _openInstance;
+  RemoteStatus? _sessions;
+  final _transfer = ValueNotifier((label: '', attention: false));
+  bool _hasFiles = false;
+  final _home = GlobalKey<ScaffoldState>();
+
+  void _switch(WorkArea next, {Target? source}) {
+    if (busy ||
+        inSettings ||
+        ModalRoute.of(context)?.isCurrent != true ||
+        (next == _area && source == null)) return;
+    if (_home.currentState?.isDrawerOpen == true) {
+      _home.currentState?.closeDrawer();
+    }
+    FocusManager.instance.primaryFocus?.unfocus();
+    if (_area == WorkArea.remote && target != null) {
+      // 终端中可能做过改动，离开后必须再次读取版本与修订。
+      select(pi, ei, si);
+    }
+    setState(() {
+      if (next == WorkArea.remote) {
+        // 独立 SSH 与工作台的发布授权相互隔离。
+        expiry?.cancel();
+        credentials.clear();
+        _hasRemote = true;
+        if (source != null) _openInstance = source;
+      }
+      if (next == WorkArea.direct) _hasDirect = true;
+      _area = next;
+    });
   }
 
-  Future<void> transferFiles() async {
-    if (busy || ModalRoute.of(context)?.isCurrent != true) return;
-    await Navigator.of(context)
-        .push<void>(MaterialPageRoute(builder: (_) => const DirectPage()));
+  Future<void> remote([Target? source]) async =>
+      _switch(WorkArea.remote, source: source);
+  Future<void> transferFiles() async => _switch(WorkArea.direct);
+  void _goHome() => _switch(WorkArea.dashboard);
+
+  void _closeRemote() {
+    _goHome();
+    setState(() {
+      _hasRemote = false;
+      _openInstance = null;
+      _sessions = null;
+    });
+  }
+
+  void _closeDirect() {
+    _goHome();
+    setState(() {
+      _hasDirect = false;
+      _hasFiles = false;
+      _transfer.value = (label: '', attention: false);
+    });
+  }
+
+  bool get _hasWork => (_sessions?.live ?? 0) > 0 || _hasFiles;
+  Future<void> _back() async {
+    if (_area != WorkArea.dashboard) {
+      _goHome();
+      return;
+    }
+    if (_confirmingExit ||
+        !_hasWork ||
+        busy ||
+        ModalRoute.of(context)?.isCurrent != true) return;
+    _confirmingExit = true;
+    final exit = await confirm(context, '退出 ReleaseDeck',
+        '其他标签还有会话、直传任务或本次收发内容。退出将断开会话、停止传输并清空临时记录。', '确认退出');
+    _confirmingExit = false;
+    if (mounted && exit && ModalRoute.of(context)?.isCurrent == true) {
+      await SystemNavigator.pop();
+    }
   }
 
   Future<void> settings() async {
@@ -420,6 +479,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     _foreground = state == AppLifecycleState.resumed;
     _scheduleUpdate();
     if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.hidden ||
         state == AppLifecycleState.detached) {
       credentialGeneration++;
       expiry?.cancel();
@@ -433,6 +493,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     updates.removeListener(updateStatus);
     nextUpdate?.cancel();
     updates.dispose();
+    _transfer.dispose();
     expiry?.cancel();
     credentials.clear();
     super.dispose();
@@ -637,6 +698,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
   }
 
   void clearSession({bool keepOtherRequests = false}) {
+    widget.app.store.forgetRemotePasswords();
     expiry?.cancel();
     credentials.clear();
     artifacts.clear();
@@ -907,7 +969,9 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
     final footer =
         Column(crossAxisAlignment: CrossAxisAlignment.stretch, children: [
       const Divider(height: 18),
-      if (credentials.isNotEmpty || artifacts.isNotEmpty)
+      if (credentials.isNotEmpty ||
+          artifacts.isNotEmpty ||
+          _sessions?.remembered == true)
         item('清除会话', Icons.lock_reset_rounded, clearSession),
       Tooltip(
           message: '设置',
@@ -959,8 +1023,13 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
                         if (project != null)
                           item('项目发布', Icons.rocket_launch_outlined,
                               projectWorkspace),
-                        item('远程连接', Icons.terminal_rounded, remote),
-                        item('文件直传', Icons.swap_horiz_rounded, transferFiles),
+                        if (drawer &&
+                            (MediaQuery.sizeOf(context).width < 650 ||
+                                MediaQuery.textScalerOf(context).scale(14) >
+                                    21)) ...[
+                          item('远程连接', Icons.terminal_rounded, remote),
+                          item('文件直传', Icons.swap_horiz_rounded, transferFiles)
+                        ],
                         const Divider(height: 20),
                         section('项目', '新建项目', addProject),
                         for (final (i, p) in deck.projects.indexed)
@@ -1304,6 +1373,57 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
 
   @override
   Widget build(BuildContext context) {
+    final remote = _sessions;
+    final count = remote?.connected ?? 0;
+    return PopScope(
+        canPop: _area == WorkArea.dashboard && !_hasWork,
+        onPopInvoked: (popped) {
+          if (!popped) unawaited(_back());
+        },
+        child: WorkTabs(
+            active: _area,
+            open: busy ? null : _switch,
+            remoteAlert: remote?.disconnected == true,
+            transfer: _transfer,
+            remoteLabel: _area == WorkArea.remote
+                ? ''
+                : remote?.disconnected == true
+                    ? (count > 0 ? '$count 在线' : '已断开')
+                    : count > 0
+                        ? '$count 在线'
+                        : remote?.connecting == true
+                            ? '连接中'
+                            : '',
+            home: _dashboard(context),
+            remote: !_hasRemote
+                ? null
+                : ServerWorkspace(
+                    store: widget.app.store,
+                    source: _openInstance,
+                    active: _area == WorkArea.remote,
+                    onHome: _goHome,
+                    onClose: _closeRemote,
+                    onStatus: (status) {
+                      if (mounted && _hasRemote && status != _sessions) {
+                        setState(() => _sessions = status);
+                      }
+                    }),
+            direct: !_hasDirect
+                ? null
+                : DirectPage(
+                    onHome: _goHome,
+                    onClose: _closeDirect,
+                    onStatus: (status) {
+                      if (!mounted || !_hasDirect) return;
+                      _transfer.value =
+                          (label: status.label, attention: status.attention);
+                      if (_hasFiles != status.dirty) {
+                        setState(() => _hasFiles = status.dirty);
+                      }
+                    })));
+  }
+
+  Widget _dashboard(BuildContext context) {
     final size = MediaQuery.sizeOf(context);
     final scale = MediaQuery.textScalerOf(context).scale(16) / 16;
     final wide = size.width >= 960 && scale <= 1.5;
@@ -1339,6 +1459,7 @@ class _DashboardState extends State<Dashboard> with WidgetsBindingObserver {
         child: Focus(
             autofocus: true,
             child: Scaffold(
+              key: _home,
               drawer: wide || busy ? null : Drawer(child: sidebar(true)),
               body: Row(children: [
                 if (expanded) SizedBox(width: 206, child: sidebar(false)),

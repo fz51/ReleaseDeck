@@ -5,7 +5,23 @@ import 'package:flutter/services.dart';
 import 'core_engine.dart';
 import 'deck.dart';
 import 'deployment_upload.dart';
+import 'direct_transfer.dart' show directMaxFiles, TransferFailure;
 import 'transport_failure.dart';
+
+// 直传多选与单个制品/私钥选择严格分离。替换一件时拒绝任何多值结果。
+Future<List<String>> pickMacTransferFiles({required bool single}) async {
+  const channel = MethodChannel('dev.releasedeck.app/files');
+  final paths =
+      await channel.invokeListMethod<String>('pickTransferFiles', !single);
+  if (paths == null || paths.isEmpty) return const [];
+  if ((single && paths.length != 1) ||
+      paths.length > directMaxFiles ||
+      paths.any((path) =>
+          path.isEmpty || !path.startsWith('/') || path.contains('\x00'))) {
+    throw const TransferFailure('选择结果无效或超出数量限制，请重新选择。');
+  }
+  return paths;
+}
 
 Future<bool> confirm(
         BuildContext context, String title, String body, String action) async =>

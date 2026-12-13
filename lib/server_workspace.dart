@@ -7,6 +7,15 @@ import 'server_catalog_dialog.dart';
 import 'server_connection.dart';
 import 'server_page.dart';
 import 'server_tab.dart';
+import 'server_target.dart';
+
+typedef RemoteStatus = ({
+  int live,
+  int connected,
+  bool remembered,
+  bool disconnected,
+  bool connecting
+});
 
 /// 只有前台页能接受输入。关闭一个标签时只销毁属于该页的 SSH 和 SFTP。
 class ServerWorkspace extends StatefulWidget {
@@ -15,8 +24,15 @@ class ServerWorkspace extends StatefulWidget {
       required this.store,
       this.initial,
       this.source,
+      this.active = true,
+      this.onHome,
+      this.onClose,
+      this.onStatus,
       this.transport = const ServerTransport()});
   final DeckStore store;
+  final bool active;
+  final VoidCallback? onHome, onClose;
+  final ValueChanged<RemoteStatus>? onStatus;
   final Service? initial;
   final Target? source;
   final ServerTransport transport;
@@ -26,12 +42,37 @@ class ServerWorkspace extends StatefulWidget {
 
 class _ServerWorkspaceState extends State<ServerWorkspace> {
   int _serial = 1;
-  late final _tabs = [ServerTab(_serial, widget.initial)];
+  late final _tabs = [
+    ServerTab(_serial, widget.initial, source: widget.source)
+  ];
   late ServerTab _active = _tabs.first;
   bool _leave = false, _asking = false;
   final _strip = ScrollController();
   final _workspaceFocus = FocusNode(debugLabel: 'Server workspace');
   final _recent = <String>[];
+
+  @override
+  void didUpdateWidget(ServerWorkspace oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.active && !widget.active) _active.suspendInput?.call();
+    final target = widget.source;
+    if (widget.active &&
+        target != null &&
+        !identical(target, oldWidget.source)) {
+      // 服务菜单只激活配置完整匹配且未撤权的实例，不复用同地址的独立主机。
+      final match = _tabs
+          .where((tab) =>
+              !tab.retired &&
+              tab.source != null &&
+              ServerTarget(tab.source!).sameInstance(target))
+          .firstOrNull;
+      _active.suspendInput?.call();
+      _tiles = const {};
+      _active = match ?? ServerTab(++_serial, null, source: target);
+      if (match == null) _tabs.add(_active);
+      _reveal();
+    }
+  }
 
   @override
   void dispose() {
@@ -42,11 +83,20 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
 
   bool get _current =>
       mounted &&
+      widget.active &&
       !_asking &&
       !_leave &&
       ModalRoute.of(context)?.isCurrent == true;
   void _redraw() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    widget.onStatus?.call((
+      live: _tabs.where((t) => t.live).length,
+      connected: _tabs.where((t) => t.connected).length,
+      remembered: _tabs.any((t) => t.remembered),
+      disconnected: _tabs.any((t) => t.disconnected),
+      connecting: _tabs.any((t) => t.connecting)
+    ));
   }
 
   void _reveal() {
@@ -85,7 +135,9 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
     try {
       final prefs = await SharedPreferences.getInstance();
       await prefs.reload();
-      if (!mounted || ModalRoute.of(context)?.isCurrent != true) return;
+      if (!mounted ||
+          !widget.active ||
+          ModalRoute.of(context)?.isCurrent != true) return;
       final catalog = ServerCatalog(ServerRepository(prefs), widget.store);
       chosen = await showDialog<CatalogHost>(
           context: context,
@@ -136,6 +188,7 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
       _tabs.removeAt(index);
       if (_active == tab) _active = _tabs[index.clamp(0, _tabs.length - 1)];
     });
+    _redraw();
     _reveal();
   }
 
@@ -151,6 +204,11 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
           '全部断开');
       _asking = false;
       if (!yes || !_current) return;
+    }
+    if (widget.onClose != null) {
+      _active.suspendInput?.call();
+      widget.onClose!();
+      return;
     }
     setState(() => _leave = true);
     WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -353,7 +411,7 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
                 child: PrimaryScrollController.none(
                     child: ServerTabScope(
                         tab: t,
-                        active: active,
+                        active: widget.active && active,
                         tiled: tiled,
                         onUpdate: _redraw,
                         activate: () {
@@ -366,10 +424,8 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
                             child: IgnorePointer(
                                 ignoring: !active && !tiled,
                                 child: ServerPage(
-                                    key: t.id == 1
-                                        ? ObjectKey(widget.source)
-                                        : null,
-                                    source: t.id == 1 ? widget.source : null,
+                                    key: ObjectKey(t),
+                                    source: t.source,
                                     store: widget.store,
                                     knownOnly: t.id != 1,
                                     transport: widget.transport,
@@ -396,10 +452,24 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
     // 填写凭据、等待主机核验时仍须保护标签，但尚未建立实际会话。
     final activeCount =
         _tabs.where((t) => t.connected || t.transferring).length;
+    // 桌面把主机标签和工具放在一行。收窄后让标签独占一行，始终从左边开始。
+    final inline = widget.onHome != null &&
+        bounds.maxWidth >= 850 &&
+        MediaQuery.textScalerOf(context).scale(14) <= 21;
+    Widget strip() => Align(
+        alignment: Alignment.centerLeft,
+        heightFactor: 1,
+        child: SingleChildScrollView(
+          controller: _strip,
+          scrollDirection: Axis.horizontal,
+          padding:
+              EdgeInsets.symmetric(horizontal: inline ? 0 : 12, vertical: 5),
+          child: Row(children: [for (final tab in _tabs) _label(tab)]),
+        ));
     return PopScope(
-        canPop: _leave || live == 0,
+        canPop: widget.onHome != null || _leave || live == 0,
         onPopInvoked: (didPop) {
-          if (!didPop) unawaited(_exit());
+          if (!didPop && widget.onHome == null) unawaited(_exit());
         },
         child: Shortcuts(
             shortcuts: sessionKeys,
@@ -424,59 +494,76 @@ class _ServerWorkspaceState extends State<ServerWorkspace> {
                     focusNode: _workspaceFocus,
                     autofocus: true,
                     child: Scaffold(
-                        appBar: AppBar(title: const Text('远程连接'), actions: [
-                          if (activeCount > 0 &&
-                              MediaQuery.sizeOf(context).width >= 540)
-                            Padding(
-                                padding: const EdgeInsets.only(right: 12),
-                                child: Text('$activeCount 个活动会话',
-                                    style: Theme.of(context)
-                                        .textTheme
-                                        .bodyMedium)),
-                          if (canTile)
-                            TextButton.icon(
-                              key: const ValueKey('sessions.split'),
-                              onPressed: () => _tile(),
-                              label: Text(_tiles.isNotEmpty
-                                  ? '收起平铺'
-                                  : canChooseGrid
-                                      ? '双端平铺'
-                                      : '平铺终端'),
-                              icon: Icon(
-                                  _tiles.isEmpty
-                                      ? Icons.vertical_split_outlined
-                                      : Icons.fullscreen_exit,
-                                  size: 18),
-                            ),
-                          if (canChooseGrid)
-                            TextButton.icon(
-                              key: const ValueKey('sessions.grid'),
-                              onPressed: () => _tile(grid: true),
-                              icon:
-                                  const Icon(Icons.grid_view_rounded, size: 18),
-                              label: const Text('多端平铺'),
-                            ),
-                          TextButton.icon(
-                              key: const ValueKey('sessions.catalog'),
-                              onPressed: _active.connecting ? null : _catalog,
-                              icon: const Icon(Icons.dns_outlined, size: 18),
-                              label: const Text('主机簿')),
-                          IconButton(
-                              key: const ValueKey('sessions.add'),
-                              tooltip: '新建会话  Ctrl+Shift+T',
-                              onPressed: _active.connecting ? null : _add,
-                              icon: const Icon(Icons.add)),
-                        ]),
+                        appBar: AppBar(
+                            leading: widget.onHome == null
+                                ? null
+                                : BackButton(onPressed: widget.onHome),
+                            titleSpacing: inline ? 0 : null,
+                            title: inline
+                                ? strip()
+                                : widget.onHome != null && bounds.maxWidth < 540
+                                    ? null
+                                    : const Text('远程连接'),
+                            toolbarHeight: widget.onHome == null
+                                ? null
+                                : inline
+                                    ? 58
+                                    : 46,
+                            actions: [
+                              if (activeCount > 0 &&
+                                  MediaQuery.sizeOf(context).width >= 540)
+                                Padding(
+                                    padding: const EdgeInsets.only(right: 12),
+                                    child: Text('$activeCount 个活动会话',
+                                        style: Theme.of(context)
+                                            .textTheme
+                                            .bodyMedium)),
+                              if (canTile)
+                                TextButton.icon(
+                                  key: const ValueKey('sessions.split'),
+                                  onPressed: () => _tile(),
+                                  label: Text(_tiles.isNotEmpty
+                                      ? '收起平铺'
+                                      : canChooseGrid
+                                          ? '双端平铺'
+                                          : '平铺终端'),
+                                  icon: Icon(
+                                      _tiles.isEmpty
+                                          ? Icons.vertical_split_outlined
+                                          : Icons.fullscreen_exit,
+                                      size: 18),
+                                ),
+                              if (canChooseGrid)
+                                TextButton.icon(
+                                  key: const ValueKey('sessions.grid'),
+                                  onPressed: () => _tile(grid: true),
+                                  icon: const Icon(Icons.grid_view_rounded,
+                                      size: 18),
+                                  label: const Text('多端平铺'),
+                                ),
+                              TextButton.icon(
+                                  key: const ValueKey('sessions.catalog'),
+                                  onPressed:
+                                      _active.connecting ? null : _catalog,
+                                  icon:
+                                      const Icon(Icons.dns_outlined, size: 18),
+                                  label: const Text('主机簿')),
+                              IconButton(
+                                  key: const ValueKey('sessions.add'),
+                                  tooltip: '新建会话  Ctrl+Shift+T',
+                                  onPressed: _active.connecting ? null : _add,
+                                  icon: const Icon(Icons.add)),
+                              if (widget.onClose != null && _tabs.length > 1)
+                                IconButton(
+                                    tooltip: '关闭全部远程标签',
+                                    onPressed: _exit,
+                                    icon: const Icon(
+                                        Icons.layers_clear_outlined,
+                                        size: 19)),
+                            ]),
                         body: SafeArea(
                             child: Column(children: [
-                          SingleChildScrollView(
-                              controller: _strip,
-                              scrollDirection: Axis.horizontal,
-                              padding: const EdgeInsets.symmetric(
-                                  horizontal: 12, vertical: 5),
-                              child: Row(children: [
-                                for (final tab in _tabs) _label(tab)
-                              ])),
+                          if (!inline) strip(),
                           const Divider(height: 1),
                           Expanded(child: LayoutBuilder(builder: _panels)),
                         ])))))));

@@ -196,6 +196,16 @@ void main() {
     expect(_window(t).contains('连接池等待超过'), isTrue);
     expect(_window(t).contains('token=[REDACTED]'), isTrue);
     expect(_window(t).contains('已收到回执'), isTrue);
+    final snapshot = _window(t);
+    await _tap(t, find.byKey(const ValueKey('work.direct')));
+    await t.pumpAndSettle();
+    expect(_id('log-output'), findsNothing);
+    await _tap(t, find.byKey(const ValueKey('work.dashboard')));
+    await t.pumpAndSettle();
+    await _tap(t, find.byKey(const ValueKey('work.remote')));
+    await t.pumpAndSettle();
+    expect(t.widget<TextField>(_id('log-filter')).controller!.text, 'checkout');
+    expect(_window(t), snapshot);
     expect(events.readAsLinesSync(), initial);
     if (render) {
       await Scrollable.ensureVisible(t.element(_id('log-output')),

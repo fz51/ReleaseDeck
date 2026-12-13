@@ -1,12 +1,16 @@
 // Four real isolated SSH PTYs. The fixture accepts only inert ASCII signals.
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:crypto/crypto.dart';
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:releasedeck/auth.dart';
 import 'package:releasedeck/deck.dart';
+import 'package:releasedeck/direct_transfer.dart';
 import 'package:releasedeck/main.dart' show ReleaseDeck;
 import 'package:releasedeck/preferences.dart';
 import 'package:releasedeck/server_connection.dart';
@@ -15,6 +19,7 @@ import 'package:shared_preferences/shared_preferences.dart';
 import 'package:xterm/xterm.dart';
 
 import 'capture_helpers.dart';
+import 'manifest_editor_test.dart' show FixturePicker;
 
 class _Node {
   _Node(this.home, this.host, this.password, this.pin, this.label);
@@ -183,7 +188,115 @@ void _connections(List<_Node> nodes, _Transport transport) {
 void main() {
   final python = Platform.environment['RELEASEDECK_SSH_TEST_PYTHON'];
   final render = Platform.environment['RELEASEDECK_CAPTURE_GRID_LIVE'] == '1';
-  if (render) setUpAll(() => loadFonts(terminal: true));
+  final tabs = Platform.environment['RELEASEDECK_CAPTURE_TABS'] == '1';
+  if (render || tabs) setUpAll(() => loadFonts(terminal: true));
+
+  testWidgets('工作台真实回环 · SSH 保活、手动重连、后台加密传输与回执互不干扰', (t) async {
+    t.view.physicalSize = const Size(1280, 720);
+    t.view.devicePixelRatio = 1;
+    addTearDown(t.view.resetPhysicalSize);
+    addTearDown(t.view.resetDevicePixelRatio);
+    final node = (await t.runAsync(() => _Node.start(python!, 1)))!;
+    SharedPreferences.setMockInitialValues({});
+    final prefs = await SharedPreferences.getInstance();
+    final store = DeckStore(prefs);
+    final repository = ServerRepository(prefs);
+    await repository.save([node.host]);
+    await repository.trust(node.host.service.pinKey, node.pin);
+    final root = node.home;
+    final inbox = Directory('${root.path}/inbox')..createSync();
+    final source = File('${root.path}/app-build.bin')
+      ..writeAsBytesSync(List<int>.generate(512 * 1024, (i) => i % 251));
+    final digest = sha256.convert(source.readAsBytesSync()).toString();
+    final initial = FilePicker.platform;
+    FilePicker.platform = FixturePicker()..files.add(source);
+    addTearDown(() => FilePicker.platform = initial);
+    final receiver = DirectTransfer();
+    addTearDown(receiver.cancel);
+    List<TransferOffer>? offered;
+    late Completer<Directory?> approve;
+    final code = (await t.runAsync(() async {
+      approve = Completer<Directory?>();
+      return receiver.listenBatch(InternetAddress.loopbackIPv4,
+          accept: (items) {
+        offered = items;
+        return approve.future;
+      });
+    }))!;
+    final screen = GlobalKey();
+    await t.pumpWidget(RepaintBoundary(
+        key: screen, child: ReleaseDeck(store: store, initial: store.load())));
+    await t.pumpAndSettle();
+    await _tap(t, _id('work.remote'));
+    await t.pumpAndSettle();
+    await _tap(t, _id('server.connect'));
+    await t.pump(const Duration(milliseconds: 350));
+    await _tap(t, _id('auth.remember'));
+    await t.enterText(find.byKey(const ValueKey(false)), node.password);
+    await _tap(t, find.text('连接'));
+    bool ready() => _terminal(node.label).evaluate().isNotEmpty;
+    await _until(t, '首次登录', ready);
+    await t.pumpAndSettle();
+    final terminal = _view(t, node.label).terminal;
+    terminal.textInput('A');
+    await _until(
+        t, '输入回显', () => terminal.buffer.getText().contains('INPUT A'));
+    await _tap(t, _id('work.direct'));
+    await t.pumpAndSettle();
+    terminal.textInput('X');
+    await _tap(t, _id('direct.pick'));
+    await _until(t, '文件入队',
+        () => find.textContaining('app-build.bin').evaluate().isNotEmpty);
+    await t.pumpAndSettle();
+    if (tabs) {
+      _noSecrets(t, [node]);
+      await capture(t, screen, 'tabs-direct-1280');
+    }
+    await t.enterText(_id('direct.code'), code);
+    await _tap(t, _id('direct.send'));
+    await _until(t, '接收端等待确认', () => offered != null);
+    expect(inbox.listSync(), isEmpty);
+    expect(offered!.single.sha256, digest);
+    await _tap(t, _id('work.remote'));
+    await t.pumpAndSettle();
+    expect(_view(t, node.label).terminal, same(terminal));
+    expect(node.inputs, [65]);
+    expect(node.events.where((e) => e['kind'] == 'auth'), hasLength(1));
+    expect(find.text('进行中'), findsOneWidget);
+    if (tabs) {
+      _noSecrets(t, [node]);
+      await capture(t, screen, 'tabs-remote-1280');
+    }
+    terminal.textInput('B');
+    await _until(t, '恢复交互', () => node.inputs.length == 2);
+    expect(node.inputs, [65, 66]);
+    approve.complete(inbox);
+    await _until(t, '后台落盘与回执', () => find.text('已发送').evaluate().isNotEmpty);
+    final received = (await t.runAsync(() => receiver.received))!;
+    expect(sha256.convert(received.readAsBytesSync()).toString(), digest);
+    expect(_view(t, node.label).terminal, same(terminal));
+    terminal.textInput('Q');
+    await _until(
+        t, 'PTY 已退出', () => _id('server.disconnected').evaluate().isNotEmpty);
+    await t.pumpAndSettle();
+    await _tap(t, _id('server.connect'));
+    await _until(t, '使用原标签限时密码重新握手', ready);
+    expect(find.byType(AlertDialog), findsNothing);
+    expect(
+        node.events.where((e) => e['kind'] == 'auth' && e['accepted'] == true),
+        hasLength(2));
+    expect(node.inputs, [65, 66, 81]);
+    expect(_view(t, node.label).terminal.buffer.getText(),
+        isNot(contains('INPUT A')));
+    await _tap(t, _id('work.direct'));
+    await t.pumpAndSettle();
+    expect(find.textContaining('已发送  app-build.bin'), findsOneWidget);
+    final persisted = prefs.getKeys().map((k) => prefs.get(k)).join();
+    expect([node.password, code, root.path].any(persisted.contains), isFalse);
+    await t.pumpWidget(const SizedBox.shrink());
+    await t.pumpAndSettle();
+  }, skip: python == null, timeout: const Timeout(Duration(minutes: 3)));
+
   testWidgets('四终端真实回环 · 首次信任、单一输入、PTY缩放和断线后不接管', (t) async {
     t.view.physicalSize = const Size(1440, 900);
     t.view.devicePixelRatio = 1;

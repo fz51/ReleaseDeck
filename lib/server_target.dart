@@ -87,6 +87,8 @@ final class ServerTarget {
   final Target target;
   final Record _binding;
 
+  bool sameInstance(Target other) => _binding == _snapshot(other);
+
   bool get canOpenRoot => serverTargetRootAllowed(target.service.root);
   bool get canOpenLog => serverLogPathAllowed(target.service.logFile);
 
