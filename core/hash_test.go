@@ -182,6 +182,15 @@ func TestHashChangesDuringActualFileRead(t *testing.T) {
 			if err := os.WriteFile(path, content, 0600); err != nil {
 				t.Fatal(err)
 			}
+			if kind == "rewrite" {
+				// Adjacent same-size writes can share a filesystem timestamp.
+				// Give the original an unambiguous mtime before taking its snapshot.
+				// Restored mtimes are covered separately by the platform token tests.
+				original := time.Unix(1609459200, 0)
+				if err := os.Chtimes(path, original, original); err != nil {
+					t.Fatal(err)
+				}
+			}
 			file, err := os.Open(path)
 			if err != nil {
 				t.Fatal(err)

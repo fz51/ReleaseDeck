@@ -36,9 +36,31 @@ func TestHashCTimeDetectsRestoredMTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	before, _ := f.Stat()
-	reader := &hashMutationReader{Reader: f, mutate: func() {
+	before, err := f.Stat()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Observe an actual ctime tick on this filesystem. A fixed 1 ms wait
+	// can still fall within a single tick on hosted Linux runners.
+	probe := path + ".clock"
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		if err := os.WriteFile(probe, []byte("tick"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		now, err := os.Stat(probe)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if now.Sys().(*syscall.Stat_t).Ctim != before.Sys().(*syscall.Stat_t).Ctim {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("filesystem ctime did not advance")
+		}
 		time.Sleep(time.Millisecond)
+	}
+	reader := &hashMutationReader{Reader: f, mutate: func() {
 		if err := os.WriteFile(path, []byte("new"), 0600); err != nil {
 			t.Fatal(err)
 		}

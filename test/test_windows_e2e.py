@@ -28,6 +28,13 @@ class WindowsAcceptanceContracts(unittest.TestCase):
         build = script.index('build windows --release --no-pub')
         self.assertLess(copy, restore)
         self.assertLess(restore, build)
+        # Each Flutter asset must also exist in both isolated source copies.
+        spec = (ROOT / 'pubspec.yaml').read_text(encoding='utf-8')
+        assets = re.findall(r'^ +\- (assets/[^\s]+)\s*$', spec, re.MULTILINE)
+        self.assertIn('assets/go-LICENSE.txt', assets)
+        for asset in assets:
+            self.assertTrue((ROOT / asset).is_file())
+            self.assertIn("'" + asset.replace('/', '\\') + "'", script[:restore])
         # A missing modules.txt breaks -mod=vendor before compilation; a missing
         # assembly input can instead break linking despite a successful go list.
         self.assertTrue((ROOT / 'core/vendor/modules.txt').is_file())

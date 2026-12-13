@@ -58,7 +58,8 @@ function Build-Release([int]$Number, [string]$Name) {
     foreach ($part in 'lib', 'assets', 'windows\runner\resources', 'windows\flutter', 'tools\windows_e2e') {
         [void][IO.Directory]::CreateDirectory((Join-Path $source $part))
     }
-    foreach ($file in 'pubspec.yaml', 'pubspec.lock', '.metadata', 'assets\runner.py', 'windows\CMakeLists.txt',
+    foreach ($file in 'pubspec.yaml', 'pubspec.lock', '.metadata', 'assets\runner.py', 'assets\go-LICENSE.txt',
+                         'windows\CMakeLists.txt',
                          'windows\flutter\CMakeLists.txt', 'windows\runner\resources\app_icon.ico') {
         Copy-Item -LiteralPath (Join-Path $repo $file) -Destination (Join-Path $source $file)
     }
